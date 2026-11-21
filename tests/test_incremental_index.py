@@ -558,3 +558,103 @@ class TestIdfIsComputedOnDemand:
         full = index.search("deploy target")
         assert lazy == full
         assert index._idf["deploy"] == math.log(1.0 + (3 - 2 + 0.5) / (2 + 0.5))
+
+
+class TestFuzzyVocabularyIsBuiltOnFirstUse:
+    """The fuzzy table is a corpus-wide walk nothing Chinese reads (D-053).
+
+    ``_touch_stats`` used to rebuild it after every write: 2.08 ms of a 2.11 ms
+    refresh on a 2,979-row store, to answer a question no Chinese query asks.
+    ``_expand`` walks the table for a term only after four guards, and a Chinese
+    query word fails the ASCII one -- three real queries over this store put 0
+    terms into that walk.
+
+    These tests pin *when the table exists*, not milliseconds. A timing bound
+    would pass on a fast machine with the eager build still in place.
+    """
+
+    def test_indexing_leaves_the_table_unbuilt(self) -> None:
+        """``index_tokens`` must not build a table the next query may not read."""
+        index = BM25(fuzzy=True)
+        index.index_tokens([(f"s{i}", [f"term{i}", "deploy"]) for i in range(50)])
+        assert len(index._df) > 40
+        assert index._fuzzy_vocab is None
+
+    def test_a_chinese_query_does_not_build_the_table(self) -> None:
+        """The path being saved is exactly this one: the guards skip every term.
+
+        If a Chinese query built the table the deferral would buy nothing for
+        the queries this store actually serves.
+        """
+        index = BM25(fuzzy=True, index_fn=lambda t: t, query_fn=lambda t: t)
+        index.index_tokens([("a", ["deploy", "目标", "回滚"]), ("b", ["redis", "部署"])])
+        assert index._fuzzy_vocab is None
+        index.search("部署目标是什么")
+        assert index._fuzzy_vocab is None
+
+    def test_a_misspelled_word_builds_the_table_and_still_expands(self) -> None:
+        """Deferral must not amputate the correction path it defers.
+
+        'retreival' is six letters, ASCII, alphabetic and absent from the
+        corpus, so it reaches the walk and must still find 'retrieval'.
+        """
+        index = BM25(fuzzy=True, index_fn=lambda t: t, query_fn=lambda t: t)
+        index.index_tokens([("a", ["retrieval", "pipeline"]), ("b", ["retrieval"])])
+        assert index._fuzzy_vocab is None
+        assert "retrieval" in index._expand(["retreival"])
+        assert index._fuzzy_vocab is not None
+
+    def test_a_write_drops_a_table_that_was_already_built(self) -> None:
+        """A stale table is a wrong answer, so a write must clear it too."""
+        index = BM25(fuzzy=True, index_fn=lambda t: t, query_fn=lambda t: t)
+        index.index_tokens(
+            [
+                (
+                    "a",
+                    ["retrieval"],
+                ),
+                ("b", ["cache"]),
+            ]
+        )
+        index._expand(["retreival"])
+        assert index._fuzzy_vocab is not None
+        assert index.add_document("c", ["database"]) is True
+        assert index._fuzzy_vocab is None
+
+    def test_an_empty_corpus_is_not_the_same_as_an_unbuilt_table(self) -> None:
+        """``None`` means 'nobody asked'; ``{}`` means 'asked, nothing matched'.
+
+        Conflating them makes ``_expand`` mistake an empty corpus for a
+        not-yet-built table and silently drop the correction path.
+        """
+        index = BM25(fuzzy=True, index_fn=lambda t: t, query_fn=lambda t: t)
+        index.index_tokens([])
+        assert index._fuzzy_vocab is None
+        assert index._fuzzy_candidates() == {}
+        # A misspelling against an empty corpus has nothing to match, and that
+        # must be a clean no-op rather than an exception.
+        assert index._expand(["retreival"]) == ["retreival"]
+
+    def test_the_deferred_build_equals_an_eager_build(self) -> None:
+        """First-use and build-immediately must produce the same table.
+
+        Not a laziness assertion: it is what would catch a deferral that forgot
+        to include a term, or one that mixed the two path's filters.
+        """
+        rows = [
+            ("a", ["retrieval", "pipeline"]),
+            ("b", ["retrieval", "index"]),
+            ("c", ["database", "layer"]),
+        ]
+        deferred = BM25(fuzzy=True, index_fn=lambda t: t, query_fn=lambda t: t)
+        deferred.index_tokens(rows)
+        lazy = dict(deferred._fuzzy_candidates())
+
+        eager = BM25(fuzzy=True, index_fn=lambda t: t, query_fn=lambda t: t)
+        eager.index_tokens(rows)
+        full = {
+            term: df
+            for term, df in eager._df.items()
+            if len(term) >= 5 and term.isascii() and term.isalpha()
+        }
+        assert lazy == full

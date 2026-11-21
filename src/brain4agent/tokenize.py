@@ -713,8 +713,8 @@ class BM25:
         self._seqs: list[list[str]] = []
         # Initialised here as well as in ``index_tokens``: ``add_document`` can
         # be the first thing an empty index does, and ``search`` reads it only
-        # through ``_expand``.
-        self._fuzzy_vocab: dict[str, int] = {}
+        # through ``_expand``. ``None`` means not built; see ``_fuzzy_candidates``.
+        self._fuzzy_vocab: dict[str, int] | None = None
         # Set when a document was appended but the corpus-wide tables (``_idf``,
         # ``_avgdl``, the fuzzy vocabulary) have not caught up yet. Every one of
         # those depends on the total document count, so an append invalidates
@@ -786,16 +786,34 @@ class BM25:
         # is a legitimate match -- raising this to six cost LoCoMo one case, and
         # skipping plural forms cost five. The reviewer flagged the inflection as
         # a defect; the measurement says it helps.
-        self._fuzzy_vocab: dict[str, int] = {}
-        if self.fuzzy:
-            self._fuzzy_vocab = {
+        #
+        # ``None`` means "not built yet", not "empty": a full rebuild can defer
+        # the comprehension to the first ``_expand`` that needs it. The lazy path
+        # exists because a Chinese query never reaches that walk -- every term it
+        # names is non-ASCII and skipped by ``_expand``'s guard -- so 2.08 ms of
+        # a 2,979-row store's post-write first query was being spent building a
+        # table no Chinese query reads (D-053).
+        self._fuzzy_vocab: dict[str, int] | None = None
+        # A full rebuild leaves nothing stale: every table was just derived from
+        # the rows in hand.
+        self._stats_stale = False
+
+    def _fuzzy_candidates(self) -> dict[str, int]:
+        """The fuzzy table, built on first use and reused until a write clears it.
+
+        Separate from ``_fuzzy_vocab`` so an empty corpus is distinguishable from
+        a table nobody has asked for yet: ``_expand`` must not mistake "not built"
+        for "no candidates" and silently drop the whole correction path.
+        """
+        vocab = self._fuzzy_vocab
+        if vocab is None:
+            vocab = {
                 term: df
                 for term, df in self._df.items()
                 if len(term) >= 5 and term.isascii() and term.isalpha()
             }
-        # A full rebuild leaves nothing stale: every table was just derived from
-        # the rows in hand.
-        self._stats_stale = False
+            self._fuzzy_vocab = vocab
+        return vocab
 
     def add_document(self, doc_id: str, tokens: list[str]) -> bool:
         """Insert one document into an existing index, in place.
@@ -850,6 +868,10 @@ class BM25:
         # otherwise see values computed for one fewer document.
         self._stats_stale = True
         self._idf = {}
+        # ``_fuzzy_vocab`` too: its df values moved with this append, so a table
+        # built before it would expand a misspelling to a word whose document
+        # count is now one short. ``None`` rather than a rebuild -- see D-053.
+        self._fuzzy_vocab = None
         return True
 
     def set_document(self, doc_id: str, tokens: list[str]) -> bool:
@@ -948,6 +970,11 @@ class BM25:
         # those.
         self._stats_stale = True
         self._idf = {}
+        # The df values the fuzzy table ranks candidates by moved here as well,
+        # and unlike idf they are *read* outside the stale flag's reach:
+        # ``_expand`` can run before anything calls ``_touch_stats``. Dropped,
+        # not rebuilt, for the reason D-053 measured.
+        self._fuzzy_vocab = None
         return True
 
     def _touch_stats(self) -> None:
@@ -974,11 +1001,11 @@ class BM25:
         # in place by ``add_document`` and ``set_document``.
         self._idf = {}
         if self.fuzzy:
-            self._fuzzy_vocab = {
-                term: df
-                for term, df in self._df.items()
-                if len(term) >= 5 and term.isascii() and term.isalpha()
-            }
+            # Dropped rather than rebuilt: the comprehension over the whole
+            # vocabulary costs 2.08 ms on a 2,979-row store, and a Chinese query
+            # never reads the result. Rebuilt on first use by
+            # ``_fuzzy_candidates``, which is the only reader (D-053).
+            self._fuzzy_vocab = None
         self._stats_stale = False
 
     def _idf_of(self, term: str) -> float:
@@ -1023,15 +1050,17 @@ class BM25:
         The closest word by document frequency wins, so between two candidates
         the more common one is chosen.
         """
-        if not self._fuzzy_vocab:
+        if not self.fuzzy:
             return terms
         out = list(terms)
         for term in set(terms):
             if term in self._df or len(term) < 6 or not term.isascii() or not term.isalpha():
                 continue
+            # Asked for only once a term actually reaches the walk, so a query
+            # with no unknown ASCII word never builds the table at all.
             best: str | None = None
             best_df = -1
-            for candidate, df in self._fuzzy_vocab.items():
+            for candidate, df in self._fuzzy_candidates().items():
                 if abs(len(candidate) - len(term)) > 1:
                     continue
                 if _within_one_edit(term, candidate) and df > best_df:
