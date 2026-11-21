@@ -3597,10 +3597,18 @@ stale flag itself so a caller that never went through `search` cannot read a
 value describing the previous corpus size. `search` builds one dict for its own
 query terms and the scoring loop does a plain lookup.
 
-**Result.** `_touch_stats` 12.66 ms -> 2.05 ms, and it no longer scales with
-vocabulary size. First query after a write: 5.51 ms against a 3.03 ms steady
-state (median of three independent trials), 1.82x instead of 4.07x. One query
-fills 2 of 31,133 idf entries.
+**Result.** `_touch_stats` 12.66 ms -> 2.05-2.18 ms across five runs of the
+same probe, and it no longer scales with vocabulary size. First query after a
+write: 5.18-5.80 ms against a 2.97-3.17 ms steady state (median of three
+independent trials per run, five runs), a 1.73-1.82x gap where the same code
+previously paid `12.66 + ~3.1` for that first query. One query fills 2 of
+31,133 idf entries.
+
+The spread is reported rather than the best run because a few-percent wobble is
+normal on this machine, and a single quoted point invites the next reader to
+read that wobble as a regression. What does not wobble is the shape:
+`_touch_stats` is now a sum over stored lengths and a df comprehension, both
+O(rows) and neither O(vocabulary).
 
 Ranking is unchanged, and that is checked rather than assumed. 289 queries over
 the same 2,978 rows, incremental maintenance against a full `_reload()`:
