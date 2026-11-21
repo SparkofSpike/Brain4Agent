@@ -39,12 +39,39 @@ def _open(args: argparse.Namespace) -> MemoryStore:
     return MemoryStore(args.db)
 
 
+def _bad_value(exc: ValueError) -> int:
+    """A value the caller mistyped is a message, not a traceback.
+
+    The date flags, and the window rules in ``supersede``, are checked deep
+    inside the store, so argparse sees nothing wrong and an unhandled
+    ValueError reaches the top of ``main``. The MCP layer already turns these
+    into a tool error; the CLI is the other way a caller reaches the same
+    code, and owes the same courtesy.
+    """
+    print(str(exc), file=sys.stderr)
+    return 1
+
+
 def cmd_add(args: argparse.Namespace) -> int:
     store = _open(args)
     try:
         sid = args.session or store.new_session()
-        store.add(args.content, session_id=sid, role=args.role, tags=tuple(args.tags))
+        try:
+            mid = store.add(
+                args.content,
+                session_id=sid,
+                role=args.role,
+                tags=tuple(args.tags),
+                valid_from=args.valid_from,
+            )
+        except ValueError as exc:
+            return _bad_value(exc)
         print(f"stored in session {sid}")
+        # The id is the handle every later act needs: supersede names two of
+        # them, and a CLI that never shows one leaves the user no way to close
+        # a window except by opening SQLite. Printed on its own line so nothing
+        # parsing the first line has to change.
+        print(f"memory id: {mid}")
         return 0
     finally:
         store.close()
@@ -59,12 +86,16 @@ def cmd_remember(args: argparse.Namespace) -> int:
     """
     store = _open(args)
     try:
-        ids = store.remember(
-            args.content,
-            session_id=args.session,
-            role=args.role,
-            tags=tuple(args.tags),
-        )
+        try:
+            ids = store.remember(
+                args.content,
+                session_id=args.session,
+                role=args.role,
+                tags=tuple(args.tags),
+                valid_from=args.valid_from,
+            )
+        except ValueError as exc:
+            return _bad_value(exc)
         if not ids:
             print("nothing durable in that turn -- not stored")
             return 0
@@ -165,7 +196,15 @@ def cmd_recall_context(args: argparse.Namespace) -> int:
 def cmd_search(args: argparse.Namespace) -> int:
     store = _open(args)
     try:
-        result = store.search(args.query, top_k=args.top_k, tags=tuple(args.tags) or None)
+        try:
+            result = store.search(
+                args.query,
+                top_k=args.top_k,
+                tags=tuple(args.tags) or None,
+                as_of=args.as_of,
+            )
+        except ValueError as exc:
+            return _bad_value(exc)
         if result.empty:
             print(f"no evidence for {args.query!r}")
             print(f"({result.sessions_searched} sessions searched)")
@@ -326,6 +365,55 @@ def cmd_forget(args: argparse.Namespace) -> int:
         store.close()
 
 
+def cmd_supersede(args: argparse.Namespace) -> int:
+    """Close ``old``'s window and point it at ``new``.
+
+    Without this command the CLI could ask a dated question but never end a
+    fact's validity, so every window opened by ``--valid-from`` stayed open
+    forever and ``--as-of`` could only ever add history, never correct it. The
+    MCP surface has had the pair since the bitemporal work; a CLI that cannot
+    do it is a different product on the same database.
+
+    Exit 1 on an unknown id, matching ``forget``: the caller asked about two
+    specific rows and one of them is not there to act on.
+    """
+    store = _open(args)
+    try:
+        try:
+            linked = store.supersede(args.old, args.new, valid_to=args.valid_to)
+        except ValueError as exc:
+            return _bad_value(exc)
+        if not linked:
+            print(f"no such memory: {args.old} or {args.new}", file=sys.stderr)
+            return 1
+        old = store._by_session_memory(args.old)
+        closes = old.valid_to if old is not None else args.valid_to or "?"
+        print(f"{args.old} now ends at {closes}, replaced by {args.new}")
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_unsupersede(args: argparse.Namespace) -> int:
+    """Undo a supersession, reopening the window.
+
+    Returns 1 when there was nothing to undo, for the same reason
+    ``unsupersede`` returns False rather than raising: "already undone" is not
+    a failure, and a script that retries after a crash should be able to say
+    so without inspecting error text.
+    """
+    store = _open(args)
+    try:
+        undone = store.unsupersede(args.memory)
+        if not undone:
+            print(f"nothing to undo for {args.memory}", file=sys.stderr)
+            return 1
+        print(f"{args.memory} is no longer superseded")
+        return 0
+    finally:
+        store.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="brain4agent",
@@ -339,6 +427,16 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--session", "-s", default=None)
     a.add_argument("--role", default="user", choices=["user", "assistant", "system"])
     a.add_argument("--tag", action="append", dest="tags", default=[], help="label; repeatable")
+    a.add_argument(
+        "--valid-from",
+        dest="valid_from",
+        default=None,
+        metavar="WHEN",
+        help=(
+            "when this became true, if that is not now (ISO instant, e.g. 2026-01-15); "
+            "recorded separately from when it was learned"
+        ),
+    )
     a.set_defaults(func=cmd_add)
 
     r = sub.add_parser("remember", help="distil a turn into durable memories")
@@ -346,6 +444,16 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--session", "-s", default=None)
     r.add_argument("--role", default="user", choices=["user", "assistant", "system"])
     r.add_argument("--tag", action="append", dest="tags", default=[], help="label; repeatable")
+    r.add_argument(
+        "--valid-from",
+        dest="valid_from",
+        default=None,
+        metavar="WHEN",
+        help=(
+            "when this became true, if that is not now (ISO instant, e.g. 2026-01-15); "
+            "recorded separately from when it was learned"
+        ),
+    )
     r.set_defaults(func=cmd_remember)
 
     e = sub.add_parser("exchange", help="store a user/assistant pair as one session")
@@ -358,6 +466,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("query")
     s.add_argument("--top-k", "-k", type=int, default=3)
     s.add_argument("--tag", action="append", dest="tags", default=[], help="filter; repeatable")
+    s.add_argument(
+        "--as-of",
+        dest="as_of",
+        default=None,
+        metavar="WHEN",
+        help=(
+            "ask the question as it stood at an ISO instant, e.g. 2026-03-01; "
+            "only memories whose validity window covers that instant are shown"
+        ),
+    )
     s.set_defaults(func=cmd_search)
 
     rc = sub.add_parser(
@@ -387,6 +505,28 @@ def build_parser() -> argparse.ArgumentParser:
     f = sub.add_parser("forget", help="delete a session")
     f.add_argument("session")
     f.set_defaults(func=cmd_forget)
+
+    sp = sub.add_parser(
+        "supersede",
+        help="close an old memory's validity window, pointing it at its replacement",
+    )
+    sp.add_argument("old", metavar="OLD_ID", help="the memory being replaced")
+    sp.add_argument("new", metavar="NEW_ID", help="the memory that replaces it")
+    sp.add_argument(
+        "--valid-to",
+        dest="valid_to",
+        default=None,
+        metavar="WHEN",
+        help=(
+            "when the old fact stopped being true, if that differs from when the "
+            "replacement starts (ISO instant); defaults to the replacement's valid_from"
+        ),
+    )
+    sp.set_defaults(func=cmd_supersede)
+
+    us = sub.add_parser("unsupersede", help="undo a supersession, reopening the window")
+    us.add_argument("memory", metavar="MEMORY_ID")
+    us.set_defaults(func=cmd_unsupersede)
 
     return p
 

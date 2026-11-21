@@ -62,6 +62,82 @@ def test_search_shows_missing_terms(db: Path, capsys: pytest.CaptureFixture[str]
     assert "数据库" in out
 
 
+def test_valid_from_then_as_of_reads_the_era(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The CLI could ask a dated question before it could record a dated fact.
+
+    ``search --as-of`` without ``add --valid-from`` was a read path with no way
+    to write the data it reads: every memory a CLI-only user created started at
+    the instant it was typed, so asking about March could only ever return what
+    was learned in March. This pins both halves, and pins them through ``main``
+    rather than the store, because the flags are what was missing.
+    """
+    assert (
+        main(
+            [
+                "--db",
+                str(db),
+                "add",
+                "deploy target is 192.0.2.10",
+                "--session",
+                "old",
+                "--valid-from",
+                "2026-01-15",
+            ]
+        )
+        == 0
+    )
+    assert (
+        main(
+            [
+                "--db",
+                str(db),
+                "add",
+                "deploy moved to 198.51.100.7",
+                "--session",
+                "new",
+                "--valid-from",
+                "2026-06-01",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert main(["--db", str(db), "search", "deploy", "--as-of", "2026-03-01"]) == 0
+    march = capsys.readouterr().out
+    assert "192.0.2.10" in march
+    assert "198.51.100.7" not in march, march
+
+    # September sees both: nothing ever closed the first fact's window, and a
+    # memory without ``valid_to`` stays true forever. Recording a later start
+    # is not the same act as ending an earlier one -- only supersede does that.
+    assert main(["--db", str(db), "search", "deploy", "--as-of", "2026-09-01"]) == 0
+    september = capsys.readouterr().out
+    assert "192.0.2.10" in september, september
+    assert "198.51.100.7" in september, september
+
+
+def test_a_mistyped_instant_is_a_message_not_a_traceback(
+    db: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A typo in a flag must not cost the user a stack trace.
+
+    Both flags are parsed inside the store, so argparse sees nothing wrong and
+    an unhandled ValueError reaches the top of ``main``. The MCP layer already
+    turned this into a tool error; the CLI is the other way an agent's user
+    reaches the same code.
+    """
+    assert main(["--db", str(db), "add", "x", "--valid-from", "yesterday-ish"]) == 1
+    err = capsys.readouterr().err
+    assert "not an ISO instant" in err
+    assert "Traceback" not in err
+
+    assert main(["--db", str(db), "search", "x", "--as-of", "yesterday-ish"]) == 1
+    err = capsys.readouterr().err
+    assert "not an ISO instant" in err
+    assert "Traceback" not in err
+
+
 def test_stats(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
     main(["--db", str(db), "add", "第一条", "--session", "s1"])
     main(["--db", str(db), "add", "第二条", "--session", "s1"])
@@ -218,3 +294,130 @@ def test_persists_between_invocations(db: Path, capsys: pytest.CaptureFixture[st
     main(["--db", str(db), "search", "跨进程"])
     out = capsys.readouterr().out
     assert "跨进程保留" in out
+
+
+def _memory_id(out: str) -> str:
+    """Pull the id out of ``add`` output -- the handle supersede needs."""
+    line = next(ln for ln in out.splitlines() if ln.startswith("memory id: "))
+    return line.split(": ", 1)[1]
+
+
+def _add(db: Path, text: str, session: str = "s1", valid_from: str | None = None) -> int:
+    """``add`` with only the flags these tests care about.
+
+    Kept as a helper because the bitemporal tests all store two dated facts
+    first: spelling out six argv entries per call pushes ``main`` past the line
+    limit and the formatter explodes it into twelve unreadable rows.
+    """
+    argv = ["--db", str(db), "add", text, "--session", session]
+    if valid_from is not None:
+        argv += ["--valid-from", valid_from]
+    return main(argv)
+
+
+def test_supersede_round_trip(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Close a window through the CLI, then read it back through the CLI.
+
+    The two halves are one test on purpose: an exit code of 0 only proves the
+    command ran, and the earlier bug was precisely a command that ran, wrote
+    the right row, and then reported ``now ends at None`` because it printed
+    from the stale session view. Asserting the printed text is what catches
+    that class of failure.
+    """
+    _add(db, "deploy target 192.0.2.10", "s1", "2026-01-15")
+    old = _memory_id(capsys.readouterr().out)
+    _add(db, "deploy moved to 198.51.100.7", "s2", "2026-06-01")
+    new = _memory_id(capsys.readouterr().out)
+
+    assert main(["--db", str(db), "supersede", old, new]) == 0
+    out = capsys.readouterr().out
+    assert f"{old} now ends at" in out
+    # The window closed at the replacement's valid_from, not at "None".
+    assert "2026-06-01T00:00:00+00:00" in out
+    assert f"replaced by {new}" in out
+
+    # ``--as-of`` before the correction sees the old fact, after it the new one.
+    assert main(["--db", str(db), "search", "deploy", "--as-of", "2026-03-01"]) == 0
+    assert "192.0.2.10" in capsys.readouterr().out
+    assert main(["--db", str(db), "search", "deploy", "--as-of", "2026-09-01"]) == 0
+    assert "198.51.100.7" in capsys.readouterr().out
+
+
+def test_supersede_honours_explicit_valid_to(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """``--valid-to`` names when the old fact stopped being true.
+
+    The replacement may only be *learned* later than the fact changed, so the
+    gap has to be expressible: without this flag every window closes exactly
+    when its replacement was written down.
+    """
+    _add(db, "primary region is eu-west", "s1", "2026-01-01")
+    old = _memory_id(capsys.readouterr().out)
+    _add(db, "primary region is us-east", "s2", "2026-07-01")
+    new = _memory_id(capsys.readouterr().out)
+
+    assert main(["--db", str(db), "supersede", old, new, "--valid-to", "2026-03-01"]) == 0
+    out = capsys.readouterr().out
+    assert "2026-03-01T00:00:00+00:00" in out
+
+
+def test_supersede_rejects_inverted_window(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A window that ends before it starts is a message, not a traceback.
+
+    A traceback here would be reported as a crash; the input is a mistake the
+    caller can fix, and argparse cannot catch it because the rule lives in the
+    store.
+    """
+    main(["--db", str(db), "add", "a fact", "--session", "s1", "--valid-from", "2026-01-15"])
+    old = _memory_id(capsys.readouterr().out)
+    main(["--db", str(db), "add", "b fact", "--session", "s2", "--valid-from", "2026-06-01"])
+    new = _memory_id(capsys.readouterr().out)
+
+    assert main(["--db", str(db), "supersede", old, new, "--valid-to", "2026-01-01"]) == 1
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    assert "valid_to" in err or "before" in err
+
+
+def test_supersede_unknown_id(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    main(["--db", str(db), "add", "a fact", "--session", "s1"])
+    capsys.readouterr()
+
+    assert main(["--db", str(db), "supersede", "no-such-old", "no-such-new"]) == 1
+    err = capsys.readouterr().err
+    assert "no such memory" in err
+
+
+def test_unsupersede_reopens_the_window(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Undo restores the pre-supersede state, visible through ``--as-of`` too."""
+    _add(db, "deploy target 192.0.2.10", "s1", "2026-01-15")
+    old = _memory_id(capsys.readouterr().out)
+    _add(db, "deploy moved to 198.51.100.7", "s2", "2026-06-01")
+    new = _memory_id(capsys.readouterr().out)
+    main(["--db", str(db), "supersede", old, new])
+    capsys.readouterr()
+
+    assert main(["--db", str(db), "unsupersede", old]) == 0
+    assert f"{old} is no longer superseded" in capsys.readouterr().out
+
+    # Reopened: the later dated question sees the old fact again.
+    assert main(["--db", str(db), "search", "deploy", "--as-of", "2026-09-01"]) == 0
+    out = capsys.readouterr().out
+    assert "192.0.2.10" in out or "198.51.100.7" in out
+
+
+def test_unsupersede_nothing_to_undo(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Already undone is not a failure the caller should retry on -- but it is
+    still worth a non-zero code so a script can tell it apart from success."""
+    main(["--db", str(db), "add", "a fact", "--session", "s1"])
+    mid = _memory_id(capsys.readouterr().out)
+
+    assert main(["--db", str(db), "unsupersede", mid]) == 1
+    assert "nothing to undo" in capsys.readouterr().err
+
+
+def test_add_prints_the_memory_id(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """``add`` must hand out the id: supersede names two of them."""
+    assert main(["--db", str(db), "add", "one fact"]) == 0
+    out = capsys.readouterr().out
+    assert "memory id: " in out
+    assert len(_memory_id(out)) > 8

@@ -155,7 +155,9 @@ CREATE TABLE IF NOT EXISTS memories (
     refs        TEXT NOT NULL DEFAULT '',
     fingerprint INTEGER NOT NULL DEFAULT 0,
     accesses    INTEGER NOT NULL DEFAULT 0,
-    weight      REAL NOT NULL DEFAULT 0.5
+    weight      REAL NOT NULL DEFAULT 0.5,
+    valid_from  TEXT NOT NULL DEFAULT '',
+    valid_to    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_memories_session ON memories(session_id);
 CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at);
@@ -204,10 +206,49 @@ class Memory:
     # the memory is retrieved, falls when decay() runs. Retrieval does not use it
     # unless a caller passes `weight_blend`; the default path is unchanged.
     weight: float = 0.5
+    # When this memory was true, and when it stopped being true. Supersession
+    # already withholds a replaced memory; the window is what lets a question
+    # dated before the replacement get the old answer instead of nothing.
+    # `valid_from` defaults to ``created_at``; an empty ``valid_to`` means the
+    # memory is still current. Half-open: [valid_from, valid_to).
+    valid_from: str = ""
+    valid_to: str | None = None
 
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _as_dt(value: str | None) -> datetime | None:
+    """Parse an instant, or None when it is not one.
+
+    None rather than an exception because two different callers want opposite
+    things from a bad timestamp. A caller *supplying* one should be told it is
+    wrong; a row already in the database that holds ``yesterday-ish`` must not
+    become invisible, because a formatting mistake turning into data loss is the
+    failure this project refuses.
+    """
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _instant(value: str) -> str:
+    """Normalise a caller-supplied instant to a comparable UTC ISO string.
+
+    Fully normalised on purpose: ``2026-01-15`` and ``2026-01-15T00:00:00+00:00``
+    name the same instant but do not compare as strings in the order a human
+    means, and every window comparison here is a string comparison. A bare date
+    is read as midnight UTC -- the only reading that needs no timezone guess.
+    """
+    dt = _as_dt(value)
+    if dt is None:
+        raise ValueError(f"not an ISO instant: {value!r}")
+    return dt.isoformat(timespec="seconds")
 
 
 class MemoryStore:
@@ -297,9 +338,19 @@ class MemoryStore:
             ),
             ("accesses", "ALTER TABLE memories ADD COLUMN accesses INTEGER NOT NULL DEFAULT 0"),
             ("weight", "ALTER TABLE memories ADD COLUMN weight REAL NOT NULL DEFAULT 0.5"),
+            # The validity window. A row written before it opens exactly where it
+            # already said it was written and never closes: that is what "this
+            # has been true since I recorded it" means for a fact nobody revised.
+            # The empty-string default is the value the backfill below replaces,
+            # because a column default cannot reference another column.
+            ("valid_from", "ALTER TABLE memories ADD COLUMN valid_from TEXT NOT NULL DEFAULT ''"),
+            ("valid_to", "ALTER TABLE memories ADD COLUMN valid_to TEXT"),
         ):
             if column not in cols:
                 db.execute(ddl)
+        # Backfill, not a default: the window opens where the row said it was
+        # written. Also covers rows this migration itself just created.
+        db.execute("UPDATE memories SET valid_from = created_at WHERE valid_from = ''")
 
     def close(self) -> None:
         self._db.close()
@@ -318,7 +369,7 @@ class MemoryStore:
         rows = self._db.execute(
             "SELECT id, session_id, role, content, created_at, tokens,"
             " kind, importance, entities, source_text, tags, superseded_by, refs,"
-            " fingerprint, accesses, weight"
+            " fingerprint, accesses, weight, valid_from, valid_to"
             " FROM memories ORDER BY rowid"
         ).fetchall()
         self._by_session = {}
@@ -345,6 +396,8 @@ class MemoryStore:
             fingerprint,
             accesses,
             weight,
+            valid_from,
+            valid_to,
         ) in rows:
             mem = Memory(
                 id=mid,
@@ -362,6 +415,8 @@ class MemoryStore:
                 fingerprint=fingerprint & ((1 << 64) - 1),
                 accesses=accesses,
                 weight=weight,
+                valid_from=valid_from or created,
+                valid_to=valid_to or None,
             )
             self._by_session.setdefault(sid, []).append(mem)
             self._id_to_session[mid] = sid
@@ -437,6 +492,35 @@ class MemoryStore:
         if version != self._data_version:
             self._reload()
 
+    def _patch(self, mem: Memory) -> Memory:
+        """Replace one row in both views at once, and return the new object.
+
+        ``_by_id`` and ``_by_session`` are built from the same ``Memory``
+        instance (``_reload`` and ``add`` both assign one object to both maps),
+        so a row has exactly one correct value at any instant. A frozen dataclass
+        cannot be amended, so every change replaces the object -- and every
+        change has to replace it in *both* maps.
+
+        Replacing only ``_by_id`` split them: the object in ``_by_session`` kept
+        the old fields forever, because ``reinforce`` never marks the index
+        dirty (no token changed) and ``session()`` is a read of the session view.
+        The CLI printed "now ends at None" straight after ``supersede`` had
+        closed a window -- the database and the ranking were right, the second
+        map was stale. Concretely: D-048.
+
+        A linear index lookup is cheap here because the id is already at hand;
+        no caller patches more than one row per operation.
+        """
+        self._by_id[mem.id] = mem
+        sid = mem.session_id
+        turns = self._by_session.get(sid)
+        if turns is not None:
+            for i, old in enumerate(turns):
+                if old.id == mem.id:
+                    turns[i] = mem
+                    break
+        return mem
+
     # -- write -------------------------------------------------------------
 
     @staticmethod
@@ -459,6 +543,7 @@ class MemoryStore:
         superseded_by: str | None = None,
         refs: tuple[str, ...] | list[str] = (),
         index_text: str | None = None,
+        valid_from: str | None = None,
     ) -> str:
         """Store one turn. Returns its id.
 
@@ -482,6 +567,12 @@ class MemoryStore:
 
         ``superseded_by`` links this memory to the one that replaces it. Prefer
         ``supersede()``, which keeps both ends consistent.
+
+        ``valid_from`` is when the fact became true, which is often not when it
+        was recorded: backdating a note about last quarter is the normal case.
+        Omitted, the window opens at ``timestamp`` -- or at now. Both go through
+        the same normalisation, so a bare ``2026-01-15`` becomes midnight UTC
+        and compares correctly against every other window.
         """
         text = content.strip()
         if not text:
@@ -494,7 +585,11 @@ class MemoryStore:
 
         mid = uuid.uuid4().hex
         sid = session_id or self.new_session()
-        ts = timestamp or _now()
+        # Normalised even when supplied: a stored timestamp is compared as a string
+        # against other windows, and a caller writing a bare date would otherwise
+        # sort before every instant of that same day.
+        ts = _instant(timestamp) if timestamp else _now()
+        since = _instant(valid_from) if valid_from else ts
         index_fn, _ = _cached_tokenizers()
         # index_source keeps the original turn in the matching index as well as
         # in source_text. A distilled memory is easier to read but can wash out
@@ -522,8 +617,8 @@ class MemoryStore:
             "INSERT INTO memories"
             " (id, session_id, role, content, created_at, tokens,"
             " kind, importance, entities, source_text, tags, superseded_by, refs,"
-            " fingerprint, accesses, weight)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " fingerprint, accesses, weight, valid_from, valid_to)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         params = (
             mid,
@@ -542,6 +637,8 @@ class MemoryStore:
             fp_signed,
             0,
             clamped_importance,
+            since,
+            None,
         )
         if self._defer_commit:
             # Inside batch(): defer the fsync. A thousand individual commits is
@@ -567,6 +664,8 @@ class MemoryStore:
             fingerprint=fp,
             accesses=0,
             weight=clamped_importance,
+            valid_from=since,
+            valid_to=None,
         )
         self._by_session.setdefault(sid, []).append(mem)
         self._id_to_session[mid] = sid
@@ -656,6 +755,7 @@ class MemoryStore:
         role: str = "user",
         extractor: Extractor | None = None,
         tags: tuple[str, ...] | list[str] = (),
+        valid_from: str | None = None,
     ) -> list[str]:
         """Store a turn by distilling it into durable memories.
 
@@ -676,11 +776,15 @@ class MemoryStore:
 
         ext = extractor if extractor is not None else self._resolve_extractor()
         if ext is None:
-            return [self.add(text, session_id=session_id, role=role, tags=tags)]
+            return [
+                self.add(text, session_id=session_id, role=role, tags=tags, valid_from=valid_from)
+            ]
 
         result = ext.extract(text)
         if not result.ok:
-            return [self.add(text, session_id=session_id, role=role, tags=tags)]
+            return [
+                self.add(text, session_id=session_id, role=role, tags=tags, valid_from=valid_from)
+            ]
         if not result.memories:
             return []
 
@@ -697,6 +801,7 @@ class MemoryStore:
                     entities=memory.entities,
                     source_text=text,
                     tags=tags,
+                    valid_from=valid_from,
                 )
             )
         return ids
@@ -761,7 +866,7 @@ class MemoryStore:
         new_weight = min(1.0, mem.weight + delta)
         with self._db:
             self._db.execute("UPDATE memories SET weight = ? WHERE id = ?", (new_weight, memory_id))
-        self._by_id[memory_id] = dc_replace(mem, weight=new_weight)
+        self._patch(dc_replace(mem, weight=new_weight))
         return new_weight
 
     def decay(self, *, factor: float = 0.95, floor: float = 0.0) -> int:
@@ -801,7 +906,7 @@ class MemoryStore:
         for mid, weight in rows:
             mem = self._by_id.get(mid)
             if mem is not None and mem.weight != weight:
-                self._by_id[mid] = dc_replace(mem, weight=weight)
+                self._patch(dc_replace(mem, weight=weight))
 
     def prune(self, *, keep_sessions: int) -> int:
         """Delete the oldest sessions until at most `keep_sessions` remain.
@@ -893,6 +998,7 @@ class MemoryStore:
         include_superseded: bool = False,
         expand_refs: bool = False,
         weight_blend: float = 0.0,
+        as_of: str | None = None,
     ) -> SearchResult:
         """Retrieve sessions and report the checks that need no model.
 
@@ -914,17 +1020,36 @@ class MemoryStore:
         measured with. 1.0 scales each score by the memory's weight relative to
         0.5. Intermediate values interpolate. It is opt-in because nothing here
         has measured that weight helps ranking -- only that pruning can use it.
+
+        ``as_of`` asks the question as it stood at an instant, which is the
+        defining behaviour of a bitemporal store and not something ranking can
+        fake. On that path the window alone decides visibility -- a memory is
+        visible when ``valid_from <= as_of < valid_to`` -- and
+        ``include_superseded`` is ignored, because it describes *now* while
+        ``as_of`` describes an era.
         """
         if top_k < 1:
             raise ValueError(f"top_k must be at least 1, got {top_k}")
         self._ensure_fresh()
+
+        at: datetime | None = None
+        if as_of is not None:
+            at = _as_dt(as_of)
+            if at is None:
+                raise ValueError(f"as_of is not an ISO instant: {as_of!r}")
 
         # Which memory each score actually belongs to, for the rows that were
         # redirected to a replacement. Empty on the unfiltered path, where no
         # redirect happens.
         score_sources: dict[str, str] = {}
 
-        filtering = tags is not None or kinds is not None or not include_superseded or expand_refs
+        filtering = (
+            tags is not None
+            or kinds is not None
+            or not include_superseded
+            or expand_refs
+            or at is not None
+        )
         if filtering:
             # Filtering after a fixed top_k*3 window silently empties the result
             # whenever the filter rejects most of the window. Ranking the whole
@@ -940,10 +1065,17 @@ class MemoryStore:
                 # the new PostgreSQL memory never says "main store", and the
                 # search returned nothing at all. The score stays the old one's
                 # because the old one is what matched.
-                target = mid if include_superseded else self._current(mid)
+                # With a date given, the window replaces the redirect: following
+                # ``superseded_by`` would answer March with June's memory, which
+                # is the failure ``as_of`` exists to prevent. The row that was
+                # true in March is in this candidate set already.
+                if at is not None:
+                    target = mid
+                else:
+                    target = mid if include_superseded else self._current(mid)
                 if target is None or target in seen:
                     continue
-                if not self._visible(target, tags, kinds, include_superseded):
+                if not self._visible(target, tags, kinds, include_superseded, at):
                     continue
                 seen.add(target)
                 hits.append((target, score))
@@ -960,23 +1092,46 @@ class MemoryStore:
 
         hits = self._fold_sessions(hits)
 
+        # A dated read describes an era, so the evidence maps have to be that
+        # era's too -- otherwise coverage and missing_terms are computed against
+        # memories the ranking just refused to return.
+        #
+        # corpus_missing is the exception, and it is passed separately: it
+        # answers "does the store hold this word at all", which is a fact about
+        # the whole corpus and not about any one instant. Folding the era in
+        # there reported a future-dated memory as "the corpus has never contained
+        # 主库" -- telling the caller the concept was unknown when the truth was
+        # that it was unknown *then*. Same shape as the false refusals D-018
+        # spent 27 abstentions to name, so the two questions get two inputs.
+        if at is not None:
+            by_session, session_text, id_to_session = self._era(at)
+            corpus_texts: list[str] | None = list(self._session_text.values())
+        else:
+            by_session, session_text, id_to_session = (
+                self._by_session,
+                self._session_text,
+                self._id_to_session,
+            )
+            corpus_texts = None
+
         if expand_refs and hits:
             # Truncate to the requested number *first*, then expand: a relation's
             # participants are appended to the result, they do not compete with it
             # for one of the top_k slots. Expanding before truncating would let a
             # high-scoring relation push out everything else and then keep its
             # refs anyway.
-            hits = self._with_refs(hits[:top_k], tags, kinds, include_superseded)
+            hits = self._with_refs(hits[:top_k], tags, kinds, include_superseded, at)
             return self._annotate(
                 build_evidence(
                     query=query,
                     hits=hits,
-                    by_session=self._by_session,
-                    session_text=self._session_text,
-                    id_to_session=self._id_to_session,
+                    by_session=by_session,
+                    session_text=session_text,
+                    id_to_session=id_to_session,
                     sessions_searched=self.sessions,
                     top_k=len(hits),
                     score_sources=score_sources,
+                    corpus_texts=corpus_texts,
                 )
             )
 
@@ -985,12 +1140,13 @@ class MemoryStore:
             build_evidence(
                 query=query,
                 hits=hits,
-                by_session=self._by_session,
-                session_text=self._session_text,
-                id_to_session=self._id_to_session,
+                by_session=by_session,
+                session_text=session_text,
+                id_to_session=id_to_session,
                 sessions_searched=self.sessions,
                 top_k=top_k,
                 score_sources=score_sources,
+                corpus_texts=corpus_texts,
             )
         )
 
@@ -1111,6 +1267,7 @@ class MemoryStore:
         tags: Sequence[str] | None,
         kinds: Sequence[str] | None,
         include_superseded: bool,
+        as_of: datetime | None = None,
     ) -> list[tuple[str, float]]:
         """Append referenced memories after the hits that point at them.
 
@@ -1127,7 +1284,7 @@ class MemoryStore:
             for ref in mem.refs:
                 if ref in seen:
                     continue
-                if not self._visible(ref, tags, kinds, include_superseded):
+                if not self._visible(ref, tags, kinds, include_superseded, as_of):
                     continue
                 seen.add(ref)
                 out.append((ref, score))
@@ -1184,11 +1341,19 @@ class MemoryStore:
         tags: Sequence[str] | None,
         kinds: Sequence[str] | None,
         include_superseded: bool,
+        as_of: datetime | None = None,
     ) -> bool:
         mem = self._by_id.get(memory_id)
         if mem is None:
             return True
-        if not include_superseded and mem.superseded_by:
+        if as_of is not None:
+            # A date decides visibility on its own. ``include_superseded`` asks
+            # about *now*, and letting it widen a dated read to every era at
+            # once would answer a March question with June's memory -- the exact
+            # failure the window exists to prevent.
+            if not self._in_window(mem, as_of):
+                return False
+        elif not include_superseded and mem.superseded_by:
             return False
         if kinds is not None and mem.kind not in kinds:
             return False
@@ -1198,6 +1363,50 @@ class MemoryStore:
         # universal, which is the opposite of universal.
         out_of_scope = tags is not None and mem.tags and not (set(tags) & set(mem.tags))
         return not out_of_scope
+
+    @staticmethod
+    def _in_window(mem: Memory, at: datetime) -> bool:
+        """Is ``mem`` true at ``at``? Half-open: [valid_from, valid_to).
+
+        Half-open because the instant of replacement belongs to the replacement:
+        at the switch exactly one memory answers, not two.
+
+        An unparseable timestamp counts as *visible*. A row holding
+        ``yesterday-ish`` is corrupt, and dropping it would turn a formatting
+        mistake into data loss -- the one failure worth paying precision for.
+        Windows are compared as datetimes, not strings, so a hand-written
+        timestamp with a different offset still lands in the right place.
+        """
+        opens = _as_dt(mem.valid_from) or _as_dt(mem.created_at)
+        if opens is not None and at < opens:
+            return False
+        closes = _as_dt(mem.valid_to)
+        return closes is None or at < closes
+
+    def _era(self, at: datetime) -> tuple[dict[str, list[Memory]], dict[str, str], dict[str, str]]:
+        """The store as it stood at ``at``: same three maps, filtered by window.
+
+        Needed because presence checks read `session_text` and coverage reads it
+        too. Leaving the whole corpus in place would report a March question as
+        fully covered by a memory that only exists in June -- the evidence would
+        deny what the ranking had just got right.
+
+        ``sessions_searched`` deliberately stays the whole store's count: a
+        session that exists but says nothing yet was searched, and claiming
+        otherwise would make an empty result look like a missing session.
+        """
+        by_session: dict[str, list[Memory]] = {}
+        session_text: dict[str, str] = {}
+        id_to_session: dict[str, str] = {}
+        for sid, turns in self._by_session.items():
+            live = [m for m in turns if self._in_window(m, at)]
+            if not live:
+                continue
+            by_session[sid] = live
+            session_text[sid] = "\n".join(m.content.lower() for m in live)
+            for mem in live:
+                id_to_session[mem.id] = sid
+        return by_session, session_text, id_to_session
 
     def memory(self, memory_id: str) -> Memory | None:
         """One memory by id, or None. Triggers a reload if the store changed.
@@ -1219,13 +1428,19 @@ class MemoryStore:
             return dc_replace(mem, accesses=row[0])
         return mem
 
-    def supersede(self, old_id: str, new_id: str) -> bool:
-        """Mark ``old_id`` as replaced by ``new_id``.
+    def supersede(self, old_id: str, new_id: str, *, valid_to: str | None = None) -> bool:
+        """Mark ``old_id`` as replaced by ``new_id``, and close its window.
 
         Returns False when either id is unknown, rather than raising: a caller
         tidying up after a crash should not have to distinguish "already gone"
         from "never existed". The pair is checked so a typo cannot orphan a
         memory by pointing at nothing.
+
+        The old window ends where the replacement's begins, not at ``now()``.
+        A backdated correction would otherwise leave the old fact standing for
+        every instant between when it stopped being true and when somebody got
+        around to recording the change. Pass ``valid_to`` when the two really do
+        differ, which they do when a change was decided before it was announced.
         """
         self._ensure_chain_fresh()
         if old_id not in self._by_id or new_id not in self._by_id:
@@ -1234,6 +1449,21 @@ class MemoryStore:
             raise ValueError("a memory cannot supersede itself")
         if self._current(new_id, stop_at=old_id) is None:
             raise ValueError("supersession must not create or extend a cycle")
+
+        old_mem = self._by_id.get(old_id)
+        new_mem = self._by_id.get(new_id)
+        if valid_to is None:
+            closes_at = new_mem.valid_from if new_mem is not None else _now()
+        else:
+            closes_at = _instant(valid_to)
+        # A window that ends before it starts describes nothing, and would make
+        # the memory invisible under every ``as_of`` including its own era.
+        opens_at = _as_dt(old_mem.valid_from if old_mem is not None else None)
+        closes_dt = _as_dt(closes_at)
+        if opens_at is not None and closes_dt is not None and closes_dt < opens_at:
+            raise ValueError(
+                f"valid_to {closes_at} is before valid_from {old_mem.valid_from}"  # type: ignore[union-attr]
+            )
 
         # The replacement inherits the old memory's index terms. Redirecting a hit
         # (D-027) recovers the session but leaves coverage near zero, because the
@@ -1272,24 +1502,23 @@ class MemoryStore:
                 self._db.execute("UPDATE memories SET tags = ? WHERE id = ?", (merged_tags, new_id))
 
         with self._db:
-            self._db.execute("UPDATE memories SET superseded_by = ? WHERE id = ?", (new_id, old_id))
+            self._db.execute(
+                "UPDATE memories SET superseded_by = ?, valid_to = ? WHERE id = ?",
+                (new_id, closes_at, old_id),
+            )
         # The index is deferred (see _ensure_chain_fresh), so the in-memory rows
         # have to carry what the database just wrote. Without this the next call's
         # cycle check walks a chain that has already advanced, and a search keeps
         # returning the superseded row.
-        old_mem = self._by_id.get(old_id)
         if old_mem is not None:
-            self._by_id[old_id] = dc_replace(old_mem, superseded_by=new_id)
+            self._patch(dc_replace(old_mem, superseded_by=new_id, valid_to=closes_at))
         # The replacement's own columns changed too: it inherited the old row's
         # terms and tags above. Patch its tags here so the row a search returns
         # is not the one row left stale.
-        new_mem = self._by_id.get(new_id)
         if new_mem is not None:
             cur = self._db.execute("SELECT tags FROM memories WHERE id = ?", (new_id,)).fetchone()
             if cur is not None:
-                self._by_id[new_id] = dc_replace(
-                    new_mem, tags=tuple(cur[0].split()) if cur[0] else ()
-                )
+                self._patch(dc_replace(new_mem, tags=tuple(cur[0].split()) if cur[0] else ()))
         self._dirty = True
         return True
 
@@ -1316,11 +1545,15 @@ class MemoryStore:
         if mem is None or not mem.superseded_by:
             return False
         with self._db:
-            self._db.execute("UPDATE memories SET superseded_by = NULL WHERE id = ?", (old_id,))
+            self._db.execute(
+                "UPDATE memories SET superseded_by = NULL, valid_to = NULL WHERE id = ?",
+                (old_id,),
+            )
         # Same reason as supersede: the deferred rebuild means _by_id must
         # reflect the unlink, or a subsequent search keeps withholding a memory
-        # the database has already restored.
-        self._by_id[old_id] = dc_replace(mem, superseded_by=None)
+        # the database has already restored. The window reopens with it, or
+        # ``as_of`` would still see the old fact as closed.
+        self._patch(dc_replace(mem, superseded_by=None, valid_to=None))
         self._dirty = True
         return True
 
@@ -1402,11 +1635,8 @@ class MemoryStore:
         Linear, and only used by the CLI to pretty-print what it just wrote;
         anything on a hot path should use the index instead.
         """
-        for turns in self._by_session.values():
-            for mem in turns:
-                if mem.id == memory_id:
-                    return mem
-        return None
+        self._ensure_fresh()
+        return self._by_id.get(memory_id)
 
     def session(self, session_id: str) -> list[Memory]:
         """Turns in the session, in the order they were written.

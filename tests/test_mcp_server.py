@@ -337,6 +337,163 @@ class TestTools:
         assert out["result"]["isError"] is True
 
 
+class TestBitemporalThroughTools:
+    """The window must be reachable through the tool surface, not only the library.
+
+    A parameter that ``MemoryStore.add`` accepts but ``b4a_remember`` never
+    forwards is a feature no MCP client has, and the library tests would still be
+    green. Each case here drives the argument through ``handle`` exactly as a
+    caller would.
+    """
+
+    def test_remember_accepts_a_backdated_valid_from(self, server: Server) -> None:
+        out = call(server, "b4a_remember", {"content": "主库是 MySQL", "valid_from": "2026-01-15"})
+        assert out["result"]["isError"] is False, text_of(out)
+        sid = text_of(out).split()[-1]
+        mem = server.store.session(sid)[0]
+        assert mem.valid_from == "2026-01-15T00:00:00+00:00"
+        # Backdated on purpose: the fact became true before anyone wrote it down,
+        # and collapsing the two would make the window meaningless.
+        assert mem.created_at != mem.valid_from
+
+    def test_remember_rejects_a_non_instant(self, server: Server) -> None:
+        out = call(
+            server, "b4a_remember", {"content": "主库是 MySQL", "valid_from": "last tuesday"}
+        )
+        assert out["result"]["isError"] is True
+        assert "ISO" in text_of(out)
+        assert len(server.store) == 0
+
+    def test_supersede_takes_an_explicit_valid_to(self, server: Server) -> None:
+        call(
+            server,
+            "b4a_remember",
+            {"content": "主库是 MySQL", "session_id": "before", "valid_from": "2026-01-15"},
+        )
+        call(
+            server,
+            "b4a_remember",
+            {"content": "主库已迁移 PostgreSQL", "session_id": "after", "valid_from": "2026-05-01"},
+        )
+        old = json.loads(text_of(call(server, "b4a_session", {"session_id": "before"})))[0]["id"]
+        new = json.loads(text_of(call(server, "b4a_session", {"session_id": "after"})))[0]["id"]
+        out = call(
+            server,
+            "b4a_supersede",
+            {"old_id": old, "new_id": new, "valid_to": "2026-04-01"},
+        )
+        assert out["result"]["isError"] is False, text_of(out)
+        turns = json.loads(text_of(call(server, "b4a_session", {"session_id": "before"})))
+        # The closing instant is only observable here: b4a_supersede answers with
+        # the ids it was handed and says nothing about when the window closed.
+        assert turns[0]["valid_to"] == "2026-04-01T00:00:00+00:00"
+
+    def test_as_of_answers_the_era_it_names(self, server: Server) -> None:
+        call(
+            server,
+            "b4a_remember",
+            {"content": "主库是 MySQL", "session_id": "planned", "valid_from": "2026-02-01"},
+        )
+        call(
+            server,
+            "b4a_remember",
+            {"content": "主库是 PostgreSQL", "session_id": "live", "valid_from": "2026-05-01"},
+        )
+        planned = json.loads(text_of(call(server, "b4a_session", {"session_id": "planned"})))[0]
+        live = json.loads(text_of(call(server, "b4a_session", {"session_id": "live"})))[0]
+        call(server, "b4a_supersede", {"old_id": planned["id"], "new_id": live["id"]})
+
+        early = json.loads(
+            text_of(call(server, "b4a_recall", {"query": "主库", "as_of": "2026-03-01"}))
+        )
+        assert [e["session_id"] for e in early["evidence"]] == ["planned"]
+        late = json.loads(
+            text_of(call(server, "b4a_recall", {"query": "主库", "as_of": "2026-06-01"}))
+        )
+        assert [e["session_id"] for e in late["evidence"]] == ["live"]
+
+    def test_as_of_does_not_see_a_fact_that_has_not_started(self, server: Server) -> None:
+        """A future-dated memory is invisible, which is what lets a caller enter
+        a fact under its real date instead of today's."""
+        call(
+            server,
+            "b4a_remember",
+            {"content": "主库是 PostgreSQL", "valid_from": "2026-09-01"},
+        )
+        payload = json.loads(
+            text_of(call(server, "b4a_recall", {"query": "主库", "as_of": "2026-06-01"}))
+        )
+        assert payload["found"] is False
+        # The whole corpus does hold 主库 -- only not yet at that instant. Both
+        # halves matter: the empty result is the window working, and the empty
+        # corpus_missing is the window not lying about why.
+        assert payload["corpus_missing"] == []
+        assert payload["sessions_searched"] >= 1
+        # Neither the "never contained" note nor the whole-corpus "no session
+        # shares any term" note is right here: both read as statements about
+        # the store as a whole, and this is a statement about one instant.
+        assert "as of" in payload["note"], payload["note"]
+        assert "never" not in payload["note"], payload["note"]
+
+    def test_a_missing_word_is_still_called_missing_under_a_window(self, server: Server) -> None:
+        """A dated read must not lose the one signal that explains a refusal.
+
+        Tying corpus_missing to the era fixed the false "never contained" and
+        could easily have overcorrected into "nothing is ever missing", which
+        would drop the strongest abstention signal D-008/D-012 found.
+        """
+        call(server, "b4a_remember", {"content": "主库是 PostgreSQL", "valid_from": "2026-01-15"})
+        payload = json.loads(
+            text_of(call(server, "b4a_recall", {"query": "主库 RocketMQ", "as_of": "2030-03-01"}))
+        )
+        assert payload["found"] is True, payload
+        # A non-empty result under a window must still name the word no era holds:
+        # it is the one signal that explains why the coverage of this row is not 1.
+        assert payload["corpus_missing"] == ["rocketmq"], payload["corpus_missing"]
+
+    def test_an_empty_dated_result_still_names_the_word_no_era_holds(self, server: Server) -> None:
+        """The two empty results are not the same empty result.
+
+        The row exists but has not started, so the era is empty -- *and* the
+        query asked for a word the whole corpus never held. corpus_missing is a
+        fact about the corpus, so nothing about the window can suppress it.
+
+        This is the one path where three conditions meet: found false, a non-empty
+        corpus_missing, and a date. Without it, code that answers "never" with
+        "did not contain as of X" still passes every other test here, because
+        every other test either finds something or is undated.
+        """
+        call(server, "b4a_remember", {"content": "主库是 PostgreSQL", "valid_from": "2026-01-15"})
+        payload = json.loads(
+            text_of(call(server, "b4a_recall", {"query": "主库 RocketMQ", "as_of": "2025-06-01"}))
+        )
+        assert payload["found"] is False, payload
+        assert payload["corpus_missing"] == ["rocketmq"], payload["corpus_missing"]
+        # "never" is the true statement: no era holds this word, including the
+        # ones after the date asked about, so a caller must not wait for one.
+        assert "never contained" in payload["note"], payload["note"]
+        assert "as of" not in payload["note"], payload["note"]
+
+    def test_recall_rejects_a_non_instant_as_of(self, server: Server) -> None:
+        """A bad date is a caller mistake, so it must read as a tool error.
+
+        Left uncaught it reached the dispatcher's catch-all and came back as
+        ``-32603 internal error``, which reads like the server is broken rather
+        than like the argument is wrong -- the model has no reason to retry.
+        """
+        call(server, "b4a_remember", {"content": "主库是 PostgreSQL"})
+        out = call(server, "b4a_recall", {"query": "主库", "as_of": "last tuesday"})
+        assert out["result"]["isError"] is True, out
+        assert "as_of" in text_of(out)
+
+    def test_recall_rows_carry_the_window(self, server: Server) -> None:
+        """A row judged by a window must show the window it was judged by."""
+        call(server, "b4a_remember", {"content": "主库是 PostgreSQL", "valid_from": "2026-01-15"})
+        row = json.loads(text_of(call(server, "b4a_recall", {"query": "主库"})))["evidence"][0]
+        assert row["valid_from"] == "2026-01-15T00:00:00+00:00"
+        assert row["valid_to"] is None
+
+
 class TestWire:
     @pytest.mark.parametrize("encoding", ["utf-8", "cp936", "ascii"])
     def test_stdio_works_under_locale(self, encoding: str, tmp_path: Path) -> None:

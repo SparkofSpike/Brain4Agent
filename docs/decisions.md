@@ -2987,7 +2987,7 @@ Every number below is reproduced by `tests/test_supersede_scope.py` and
   redirected hit, and is `""` otherwise.
 - `unsupersede` restores the old memory as current, returns False on a second
   call rather than raising, and leaves the rest of a chain intact.
-﻿
+
 ## D-046 Linking a correction costs one row, not one rebuild
 
 **Context.** `supersede()` opened with `self._ensure_fresh()` and closed with
@@ -3096,3 +3096,115 @@ first draft was green against a broken implementation:
 Mutation-checked: restoring `_ensure_fresh()` in `supersede`, dropping either
 in-memory patch, and removing the `data_version` check each turn at least one
 test red. Recorded because a test that cannot fail is not evidence.
+
+## D-047 A fact is true for a window, and `as_of` asks inside it
+
+**Context.** The competitor framing, verbatim from Graphiti's README: "Facts
+have validity windows. When information changes, old facts are invalidated --
+not deleted." Supersession already delivered the second half. `supersede()`
+keeps the replaced row and drops it from results, and D-027 makes a hit on it
+resolve to its replacement. What it never did is answer a question asked in the
+past tense:
+
+```
+2026-01-15  deploy target is 192.0.2.10
+2026-06-01  deploy moved to 198.51.100.7
+            supersede January -> June
+
+search("deploy target", as_of="2026-03-01")   before -> 198.51.100.7
+```
+
+March's answer was in the database the whole time. Every read withheld it by
+design, so this is not a ranking problem and no tuning touches it. The row was
+there; the model of *when* was missing.
+
+This is the gap that separates "we keep old rows" from "we know what was true
+then", and the benchmark already had a question type that could not be scored
+honestly without it: `temporal-reasoning` (hit@1 1.0000) was passing on questions
+whose answers never changed, which measures date parsing rather than history.
+
+**Decision.** Two columns and one argument.
+
+- `memories.valid_from TEXT NOT NULL DEFAULT ''` and `valid_to TEXT`. Backfilled
+  from `created_at` on migration, so an old database gains windows at the
+  instant it was written rather than failing to open. `data_version`-based
+  freshness means the migration runs once, on first open.
+- `add(..., valid_from=None)`. Learning a fact now and recording that it was
+  true last quarter are different events; `created_at` answers the first,
+  `valid_from` the second. `remember()` passes it through all three of its
+  branches.
+- `search(..., as_of=None)`. When a date is given, visibility is decided by the
+  window alone and `include_superseded` loses its vote -- letting "show me
+  everything" widen a dated read to every era at once would answer a March
+  question with June's memory, which is the failure the feature exists to stop.
+- `supersede(old, new, *, valid_to=None)` closes the old window at
+  `new_mem.valid_from`, not at `now()`. When a change took effect and when it
+  was announced are not the same instant; a backdated correction must not leave
+  the old fact alive for months it was already wrong. An explicit `valid_to`
+  wins, and a window that ends before it starts raises `ValueError` instead of
+  being stored inverted.
+- The window is half-open, `[valid_from, valid_to)`. At the instant of
+  replacement exactly one memory answers, not two.
+- An unparseable timestamp counts as *visible*. A row holding `yesterday-ish` is
+  corrupt, and dropping it would convert a formatting mistake into data loss --
+  the failure class D-018 is about. Windows compare as datetimes, not strings,
+  so a hand-written offset still lands in the right place, and a bad value
+  reaching `add()` raises `ValueError` rather than being silently rewritten.
+
+`corpus_missing` keeps the whole corpus, while `term_frequencies` uses the era's
+texts. These are two different questions and D-018 is why they must stay
+separate: `corpus_missing` asks "has this word ever been written down",
+`term_frequencies` asks "does anything in this era contain it". Feeding the era
+corpus to `corpus_missing` would report a word as never recorded when the truth
+is that it had not been recorded *yet*, which is the 27-false-refusals bug
+wearing a date. MCP's empty-result `note` was split three ways for the same
+reason, and a bad `as_of` is now a tool error instead of `-32603 internal error`.
+
+**Rejected.**
+
+- *A separate `memory_history` table with a row per version.* Doubles the write
+  path and every reader, to answer a question the row itself can answer. The
+  invalidated memory is still in `memories`; it only needed to say when.
+- *Logical delete plus replay to reconstruct the past.* Replay means a search
+  has to rebuild state up to a date, which puts a linear cost on the read path
+  for every query -- the opposite of D-046's direction.
+- *Derive `valid_to` from `superseded_by` instead of storing it.* It works until
+  the replacement is itself replaced: the chain then holds the new fact's window
+  but not the old one's end, and every reader has to walk the chain to recover
+  a number that was known at write time.
+- *A closed interval `[valid_from, valid_to]`.* A closed interval makes the
+  switch instant belong to both facts, so a dated search returns the old answer
+  and its correction together. Half-open costs a one-character change and
+  removes the ambiguity at the boundary.
+- *Let a model extract timestamps from prose.* The core is model-free by
+  contract (rule 2 in AGENTS.md). A caller that knows the date passes it; one
+  that does not gets `created_at`, which is honest about what is known.
+- *Feed the era corpus to `corpus_missing`.* See above: it converts "not yet
+  recorded" into "never recorded", and those are the two fields D-018 spent 27
+  refusals separating.
+
+**Measured.** `tests/test_bitemporal.py` (20 cases, written before the
+implementation, each observed failing first) and
+`tests/test_mcp_server.py::TestBitemporalThroughTools` (9 cases, through the
+tools an agent actually calls). Full suite 477 passed, `ruff check` and
+`ruff format --check` clean, and the Chinese benchmark is identical to the
+digit: hit@1 0.9500, hit@5 1.0000, hit@10 1.0000, MRR 0.9613, abstention 12/19.
+Retrieval was not supposed to move and did not.
+
+Five mutations, each applied alone to the working tree and reverted:
+
+- *Era corpus fed to `corpus_missing`* -> red (`test_an_empty_dated_result...`).
+- *The `note` wording collapsed back to one sentence* -> red: a dated empty
+  result said "did not contain, as of" about a word the corpus never held.
+- *`ValueError` allowed to escape to the tool layer* -> red.
+- *`build_evidence` drops the window from the rows it emits* -> red.
+- *`_with_refs` expands refs ignoring `as_of`* -> **green, 476 passed**, and
+  that is the entry worth keeping. The first draft of the guard had no test
+  that could reach it: refs are expanded *after* ranking, so a case had to be
+  built where the hub memory is the only hit and both refs arrive through it.
+  Built that way it fails in two directions at once -- the ref that is inside
+  the window disappears (superseded *now*, so the now-rule hides it) and the
+  ref that is true only later leaks in (not superseded yet, so the now-rule
+  admits it): `test_expand_refs_respects_the_window_it_is_asked_about` ->
+  red. Recorded because a test that cannot fail is not evidence, and because
+  the mutation was what found the blind spot, not review.

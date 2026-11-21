@@ -256,6 +256,7 @@ def build_evidence(
     sessions_searched: int,
     top_k: int,
     score_sources: dict[str, str] | None = None,
+    corpus_texts: list[str] | None = None,
 ) -> SearchResult:
     """Turn ranked memory ids into ranked session evidence.
 
@@ -265,6 +266,16 @@ def build_evidence(
     search. Tokenising for presence would also be wrong in the other direction:
     a session containing 数据 and 存量 separately is not a session about
     数据库, but a bag of bigrams says it is.
+
+    ``corpus_texts`` is the *whole* corpus, and it differs from ``by_session``
+    only under a dated read. Those two questions must not be answered from the
+    same text: "does the store hold this word anywhere" is a fact about the
+    corpus, while "was it present at that instant" is a fact about an era.
+    Computing ``corpus_missing`` from the era turned a future-dated memory into
+    "the corpus has never contained 主库" -- a confident false refusal, the exact
+    failure class D-018 spent 27 false abstentions to name. So the era decides
+    ranking, coverage and per-session ``missing_terms``; the full corpus decides
+    ``corpus_missing`` and nothing else.
     """
     q_terms = question_terms(query)
 
@@ -276,11 +287,14 @@ def build_evidence(
     # Checked once against the joined corpus, not per session: 用户 missing from
     # one session says nothing, 用户 missing from every session says everything.
     texts = list(session_text.values())
-    joined = "\n".join(texts)
+    whole = texts if corpus_texts is None else corpus_texts
+    joined = "\n".join(whole)
     corpus_missing = [t for t in q_terms if t not in joined]
-    # Counted here rather than only on the non-empty path: a query that matches
-    # nothing still needs to say whether that is because the words are absent
-    # (0) or because they are everywhere but together mean nothing.
+    # Frequency stays inside the era, unlike ``corpus_missing``: it exists to
+    # explain this ranking, and a count drawn from memories the ranking refused
+    # to consider reads as a contradiction ("freq 3" beside "no session shares
+    # a term"). Under a dated read 0 is the meaningful number -- it says the
+    # words are absent here, not that they are absent from the store.
     term_frequencies = {t: sum(1 for x in texts if t in x) for t in q_terms}
 
     if not hits:

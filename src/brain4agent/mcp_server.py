@@ -99,6 +99,16 @@ TOOLS: list[dict[str, Any]] = [
                         "project: tag."
                     ),
                 },
+                "valid_from": {
+                    "type": "string",
+                    "description": (
+                        "When the fact became true, as an ISO instant -- often not "
+                        "when it was recorded. Omit to open the window now. A "
+                        "memory whose window has not opened yet is invisible to "
+                        "recall, which is what lets you enter a fact under its "
+                        "real date instead of today's."
+                    ),
+                },
             },
             "required": ["content"],
         },
@@ -110,13 +120,26 @@ TOOLS: list[dict[str, Any]] = [
             "First store the correction with b4a_remember, then pass the two memory "
             "IDs from remember, recall or session. Recall follows the replacement, "
             "including queries using the old wording. Both turns remain in session "
-            "history. Only use when the caller explicitly identifies a correction."
+            "history, and the old memory's validity window closes where the "
+            "replacement's opens, so b4a_recall with as_of can still answer a "
+            "question about the earlier era. Only use when the caller explicitly "
+            "identifies a correction."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "old_id": {"type": "string", "description": "Memory being replaced."},
                 "new_id": {"type": "string", "description": "Memory that replaces it."},
+                "valid_to": {
+                    "type": "string",
+                    "description": (
+                        "ISO instant at which the old memory stopped being true. "
+                        "Defaults to the replacement's valid_from, which is the "
+                        "honest answer when the correction was recorded at the "
+                        "moment it took effect. Set it explicitly when the fact "
+                        "changed earlier than the note was written."
+                    ),
+                },
             },
             "required": ["old_id", "new_id"],
         },
@@ -161,6 +184,16 @@ TOOLS: list[dict[str, Any]] = [
                         "Only return memories carrying at least one of these tags. "
                         "Omit to search everything. Untagged memories are never "
                         "excluded by this filter."
+                    ),
+                },
+                "as_of": {
+                    "type": "string",
+                    "description": (
+                        "Ask the question as it stood at an ISO instant, e.g. "
+                        "'2026-03-01' or '2026-03-01T09:00:00Z'. Only memories "
+                        "whose validity window covers that instant are returned, "
+                        "so a fact replaced later does not answer a question "
+                        "about an earlier era. Omit for the current state."
                     ),
                 },
             },
@@ -318,16 +351,28 @@ class Server:
 
         kind = _arg_str(args, "kind") or "raw"
         tags = self._structured_tags(_arg_str_list(args, "tags"), kind, _arg_str(args, "project"))
+        valid_from = _arg_str(args, "valid_from") or None
         try:
             if distil:
                 # Tags must survive distillation. They are the caller's knowledge
                 # about scope, not text the extractor could infer, and dropping
                 # them silently made `distil: true` + `tags` write memories that
                 # no tag filter could ever find again.
-                ids = self.store.remember(content, session_id=sid, role=role, tags=tags)
+                ids = self.store.remember(
+                    content, session_id=sid, role=role, tags=tags, valid_from=valid_from
+                )
             else:
-                ids = [self.store.add(content, session_id=sid, role=role, tags=tags, kind=kind)]
-        except ValueError as exc:  # empty, too long, tag with a space
+                ids = [
+                    self.store.add(
+                        content,
+                        session_id=sid,
+                        role=role,
+                        tags=tags,
+                        kind=kind,
+                        valid_from=valid_from,
+                    )
+                ]
+        except ValueError as exc:  # empty, too long, tag with a space, bad date
             raise _ToolError(str(exc)) from exc
 
         if not ids:
@@ -340,7 +385,9 @@ class Server:
         if not old_id or not new_id:
             raise _ToolError("old_id and new_id must not be empty")
         try:
-            changed = self.store.supersede(old_id, new_id)
+            changed = self.store.supersede(
+                old_id, new_id, valid_to=_arg_str(args, "valid_to") or None
+            )
         except ValueError as exc:
             raise _ToolError(str(exc)) from exc
         if not changed:
@@ -376,6 +423,12 @@ class Server:
             "missing_terms": evidence.missing_terms,
             "tags": list(memory.tags),
             "created_at": memory.created_at,
+            # The window the row was judged by. Reported even on a plain recall:
+            # a backdated memory and one written today are different facts, and a
+            # caller reading `as_of` results cannot tell why a row appeared or
+            # vanished without seeing the dates the filter used.
+            "valid_from": memory.valid_from,
+            "valid_to": memory.valid_to,
             "kind": memory.kind,
             "text": self.store.session_text(evidence.session_id),
         }
@@ -386,8 +439,16 @@ class Server:
             raise _ToolError("query must not be empty")
         top_k = max(1, min(_arg_int(args, "top_k", 3), 20))
         tags = _arg_str_list(args, "tags")
+        as_of = _arg_str(args, "as_of") or None
 
-        result = self.store.search(query, top_k=top_k, tags=tags or None)
+        try:
+            result = self.store.search(query, top_k=top_k, tags=tags or None, as_of=as_of)
+        except ValueError as exc:
+            # A malformed date is the caller's mistake, and the window is
+            # half of what makes `as_of` worth having: failing to say which
+            # part was wrong sends the caller back to a generic internal
+            # error with no hint that the date, not the query, is the problem.
+            raise _ToolError(str(exc)) from exc
         if result.empty:
             return _text(
                 json.dumps(
@@ -399,10 +460,25 @@ class Server:
                         "term_frequencies": result.term_frequencies,
                         "related_terms": result.related_terms,
                         "note": (
-                            "no session shares any term with the query"
-                            if not result.corpus_missing
-                            else "the corpus has never contained: "
-                            + ", ".join(result.corpus_missing)
+                            # Three answers, because the empty result has three
+                            # causes and one sentence cannot name them. The
+                            # deciding field is corpus_missing: it is now a fact
+                            # about the whole corpus, so a word listed there is
+                            # absent from every era and "never" is literally
+                            # true, dated read or not. Saying "did not contain,
+                            # as of X" instead would understate it -- the caller
+                            # would wait for an era that will never answer.
+                            "the corpus has never contained: " + ", ".join(result.corpus_missing)
+                            if result.corpus_missing
+                            # The words *are* in the store; the instant is
+                            # what refused them. "no session shares any term"
+                            # would read as a statement about the whole
+                            # corpus and send the caller looking for a
+                            # spelling mistake that does not exist.
+                            else f"no session contained those terms as of {as_of}; "
+                            "the corpus holds them in another era"
+                            if as_of is not None
+                            else "no session shares any term with the query"
                         ),
                     },
                     ensure_ascii=False,
@@ -515,6 +591,12 @@ def _turn(mem: Any) -> dict[str, Any]:
         "content": mem.content,
         "created_at": mem.created_at,
         "superseded_by": mem.superseded_by,
+        # When session history is read after a correction, these are the only
+        # place the closing instant appears at all: b4a_supersede answers with
+        # the ids it was handed, and the default close at the replacement's
+        # valid_from is otherwise invisible to the caller.
+        "valid_from": mem.valid_from,
+        "valid_to": mem.valid_to,
     }
 
 
