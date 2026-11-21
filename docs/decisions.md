@@ -3097,6 +3097,30 @@ Mutation-checked: restoring `_ensure_fresh()` in `supersede`, dropping either
 in-memory patch, and removing the `data_version` check each turn at least one
 test red. Recorded because a test that cannot fail is not evidence.
 
+**The entry-point half was unobservable until a dirty store existed.** The
+guards here come in two halves -- the entry paying a rebuild, and the exit
+marking the index dirty -- and because `add()` extends the index in place, a
+loop seeded by `add()` leaves `_dirty` False, where the two entry points behave
+identically. Probing them directly on the shipped code, with `_dirty` set first:
+
+```
+                             reloads caused by supersede()
+shipped (_ensure_chain_fresh)   0
+mutated (_ensure_fresh)         1
+```
+
+So the difference was real and no test could see it. `_dirty = True` is
+reachable in production -- `add_document` and `set_document` both return False
+when the index cannot be patched -- which makes the state worth a test rather
+than a contrivance.
+`test_a_chain_call_does_not_pay_for_a_dirty_index` sets it and asserts both
+halves in one read: the chain call causes 0 reloads, the next search causes
+exactly 1. With that case in place the entry-point mutation goes red for
+`supersede` and for `unsupersede`; without it, both stayed green while the
+exit-point mutation went red on its own. A mutation matrix is the only thing
+that separates "this test is weak" from "this site is equivalent" -- measured
+site by site, not inferred from the suite's colour.
+
 ## D-047 A fact is true for a window, and `as_of` asks inside it
 
 **Context.** The competitor framing, verbatim from Graphiti's README: "Facts

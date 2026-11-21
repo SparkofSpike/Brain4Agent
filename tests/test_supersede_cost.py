@@ -98,6 +98,68 @@ class TestSupersedeDoesNotRebuild:
             "the chain path is dirtying the index again"
         )
 
+    def test_a_chain_call_does_not_pay_for_a_dirty_index(self, store: MemoryStore) -> None:
+        """A dirty index is the next *search's* debt, not the chain's.
+
+        The two entry points differ in one condition: ``_ensure_fresh`` reloads
+        when ``_dirty`` is set, ``_ensure_chain_fresh`` does not. Replacing the
+        entry with ``_ensure_fresh`` is therefore invisible in the ordinary
+        counting test, because seeding with ``add`` leaves the index clean and
+        the extra branch short-circuits. This is the state that separates them,
+        and without this case the choice of entry point is unobservable --
+        measured: with that mutation applied, every other case in this file
+        stayed green while this one went red.
+
+        ``_dirty = True`` is reachable in production: ``add_document`` and
+        ``set_document`` both return False when the index cannot be patched,
+        and the rows they would have added are exactly what a rebuild exists to
+        recover.
+        """
+        ids = [
+            store.add(f"note {i} about the deploy target", session_id=f"s{i}") for i in range(40)
+        ]
+        store._ensure_fresh()
+        store._dirty = True
+
+        read, uninstall = _count_reloads(store)
+        try:
+            store.supersede(ids[0], ids[1])
+            chain_reloads = read()
+            store.search("deploy target", top_k=1)
+            search_reloads = read() - chain_reloads
+        finally:
+            uninstall()
+
+        assert chain_reloads == 0, (
+            f"a supersede on a dirty index caused {chain_reloads} reloads; the "
+            "chain path only needs _by_id, which no write leaves stale"
+        )
+        assert search_reloads == 1, (
+            "the debt must still be paid by the read that needs the index, "
+            f"got {search_reloads} reloads"
+        )
+
+    def test_an_unsupersede_does_not_pay_for_a_dirty_index(self, store: MemoryStore) -> None:
+        """Same separation on the undo path."""
+        ids = [
+            store.add(f"note {i} about the deploy target", session_id=f"s{i}") for i in range(40)
+        ]
+        store.supersede(ids[0], ids[1])
+        store._ensure_fresh()
+        store._dirty = True
+
+        read, uninstall = _count_reloads(store)
+        try:
+            store.unsupersede(ids[0])
+            chain_reloads = read()
+            store.search("deploy target", top_k=1)
+            search_reloads = read() - chain_reloads
+        finally:
+            uninstall()
+
+        assert chain_reloads == 0, f"an unsupersede on a dirty index caused {chain_reloads} reloads"
+        assert search_reloads == 1, f"the search paid {search_reloads} reloads, expected 1"
+
     def test_correctness_survives_without_the_rebuild(self, store: MemoryStore) -> None:
         """The fix must not trade correctness for speed.
 
