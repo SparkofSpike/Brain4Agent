@@ -658,3 +658,52 @@ class TestFuzzyVocabularyIsBuiltOnFirstUse:
             if len(term) >= 5 and term.isascii() and term.isalpha()
         }
         assert lazy == full
+
+
+class TestFuzzyOffNeverBuildsTheTable:
+    """``fuzzy=False`` must short-circuit on the flag, not on the table's state.
+
+    ``BM25`` defaults to ``fuzzy=False`` and several benchmarks construct it bare,
+    while ``store.py`` builds its index with ``fuzzy=True``. ``_expand``'s guard
+    reads ``self.fuzzy``, so a non-fuzzy index never reaches the walk at all.
+    Reading the table's state instead would give the same answer only for as long
+    as nothing else had built it -- an invariant worth stating outright rather
+    than inferring from unrelated passes elsewhere in this file.
+    """
+
+    def test_a_bare_index_does_not_expand_or_build(self) -> None:
+        index = BM25(index_fn=lambda t: t, query_fn=lambda t: t)
+        index.index_tokens([("a", ["retrieval", "pipeline"])])
+        assert index._fuzzy_vocab is None
+        # Six letters, ASCII, alphabetic and absent from the corpus: every guard
+        # the walk needs is satisfied, so only the ``fuzzy`` flag can stop it.
+        assert index._expand(["retreival"]) == ["retreival"]
+        assert index._fuzzy_vocab is None
+
+    def test_a_bare_index_does_not_expand_even_with_a_built_table(self) -> None:
+        """The case that separates the flag guard from the table-state guard.
+
+        The pre-D-053 guard was ``if not self._fuzzy_vocab``, which is also true
+        for an unbuilt table -- so it happened to behave on a *fresh* index. Where
+        it differs is a built table on a non-fuzzy index: reading the flag keeps
+        the correction off, reading the table turns it on for a caller who never
+        asked for it.
+        """
+        index = BM25(index_fn=lambda t: t, query_fn=lambda t: t)
+        index.index_tokens([("a", ["retrieval"])])
+        built = index._fuzzy_candidates()
+        assert built  # the table exists and holds 'retrieval'
+        assert index._expand(["retreival"]) == ["retreival"]
+
+    def test_a_bare_index_invents_no_correction_in_results(self) -> None:
+        """The observable half: a misspelling must not match anything with fuzzy off.
+
+        This one goes through ``search``, so it keeps the default ``query_fn``:
+        the identity lambda the ``_expand`` tests use returns a *string*, which
+        ``search`` iterates character by character. That cost a first red run
+        here where the cause looked like fuzzy and was not.
+        """
+        index = BM25(index_fn=lambda t: t)
+        index.index_tokens([("a", ["retrieval"]), ("b", ["cache"])])
+        assert index.search("retreival") == []
+        assert index.search("retrieval")[0][0] == "a"
