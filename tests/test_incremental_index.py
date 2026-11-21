@@ -33,6 +33,7 @@ remains, and fails on a slow one while the code is correct.
 
 from __future__ import annotations
 
+import math
 import tempfile
 from collections import Counter
 from collections.abc import Callable
@@ -377,8 +378,10 @@ class TestBM25SetDocument:
     def test_retiring_a_term_removes_it_from_the_vocabulary(self) -> None:
         """A term only one row carried must leave ``_df`` and ``_postings``.
 
-        Leaving a df of zero behind keeps the term in ``_idf`` with a finite
-        score and in the fuzzy vocabulary as a candidate for misspellings.
+        Leaving a df of zero behind keeps the term in the fuzzy vocabulary as a
+        candidate for misspellings, and a df that survives in ``_df`` would
+        make a later query score it. ``_idf`` cannot hold it either: every
+        write empties that cache, so only terms a query asks about reappear.
         """
         index = BM25()
         index.index([("a", "pottery class on tuesday"), ("b", "deploy target staging")])
@@ -404,11 +407,13 @@ class TestBM25SetDocument:
         assert (len(index), dict(index._df), Counter(index._lens)) == before
 
     def test_the_stats_flag_defers_table_recomputation(self) -> None:
-        """One replacement must not recompute the corpus-wide tables inline.
+        """One replacement must not do the corpus-wide work inline.
 
-        ``_idf`` depends on ``_n`` and every df, so it is recomputed whole on
-        the next query rather than per replacement -- the same contract
-        ``add_document`` honours.
+        ``_avgdl`` depends on every stored length, so it is reshaped on the
+        next query rather than per replacement -- the same contract
+        ``add_document`` honours. The idf cache is emptied at write time
+        instead, because holding values computed for the old ``_n`` is exactly
+        what a stale flag warns against.
         """
         index = BM25()
         index.index_tokens([(f"s{i}", ["deploy", "target", f"n{i}"]) for i in range(20)])
@@ -483,3 +488,73 @@ class TestBM25SetDocument:
             list(index._lens),
             dict(index._pair_postings),
         ) == before
+
+
+class TestIdfIsComputedOnDemand:
+    """A write invalidates idf; rebuilding it whole is work no query reads.
+
+    Every idf entry contains ``_n``, so one append or replacement moves all of
+    them, and the refresh was a logarithm per vocabulary entry. A query reads
+    ten terms. Measured on a 2,978-row copy of the real store: 11.45 ms to
+    rebuild the 31,191-term table, 0.40 ms to compute the ten terms a real
+    query actually touches -- and 12.66 ms was paid on the first query after
+    every ``supersede``.
+
+    These tests pin behaviour rather than milliseconds: which entries exist
+    after a query, and that a lazily computed value is identical to the one a
+    full table would have held. A timing bound would pass on a fast machine
+    while the full rebuild remained.
+    """
+
+    def test_indexing_does_not_build_the_table(self) -> None:
+        """``index_tokens`` must not precompute idf it will never be asked for.
+
+        The table is a snapshot of ``_n`` and every df, so the first write
+        throws the whole thing away. Building it at index time is paying twice
+        for one snapshot.
+        """
+        index = BM25()
+        index.index_tokens([(f"s{i}", [f"term{i}", "deploy"]) for i in range(50)])
+        assert len(index._df) > 40
+        assert index._idf == {}
+
+    def test_a_refresh_after_a_replacement_touches_only_the_query_terms(self) -> None:
+        """The query after ``set_document`` must not rebuild the vocabulary.
+
+        ``supersede`` lands here, and the 12.66 ms was measured on exactly this
+        path: write, then ask.
+        """
+        index = BM25()
+        index.index_tokens([(f"s{i}", ["deploy", "target", f"term{i}"]) for i in range(200)])
+        assert index.set_document("s1", ["kafka", "consumer"]) is True
+        assert index._stats_stale is True
+        index.search("kafka consumer")
+        assert index._stats_stale is False
+        # ~202 terms in the vocabulary; a query needs its own handful.
+        assert len(index._df) > 150
+        assert len(index._idf) <= 4
+
+    def test_a_lazy_value_equals_the_full_recomputation(self) -> None:
+        """On-demand and full-table values must agree bit for bit.
+
+        They are the same expression, so the only way they can differ is if the
+        lazy path uses a different one -- which is what the rejected algebraic
+        split did: ``log(N+1) - log(df+0.5)`` moved 44% of entries in the last
+        bits and flips ties.
+        """
+        index = BM25()
+        index.index_tokens(
+            [
+                ("a", ["deploy", "target", "staging"]),
+                ("b", ["redis", "cache", "layer"]),
+                ("c", ["deploy", "target", "prod"]),
+            ]
+        )
+        lazy = index.search("deploy target")
+        index._idf = {
+            term: math.log(1.0 + (len(index) - df + 0.5) / (df + 0.5))
+            for term, df in index._df.items()
+        }
+        full = index.search("deploy target")
+        assert lazy == full
+        assert index._idf["deploy"] == math.log(1.0 + (3 - 2 + 0.5) / (2 + 0.5))

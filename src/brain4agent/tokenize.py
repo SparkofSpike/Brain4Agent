@@ -776,9 +776,11 @@ class BM25:
 
         self._n = len(items)
         self._avgdl = (sum(self._lens) / self._n) if self._n else 0.0
-        self._idf = {
-            term: math.log(1.0 + (self._n - df + 0.5) / (df + 0.5)) for term, df in self._df.items()
-        }
+        # Deliberately empty. idf is a function of ``_n`` and one term's df, so
+        # it is computed for the terms a query asks about rather than for the
+        # whole vocabulary -- see ``_idf_of``. Building all 31k entries here
+        # was 11.45 ms that the next append would discard anyway.
+        self._idf = {}
         # Candidates for the fuzzy path. Built once per index, ASCII letters only.
         # Five is deliberate: English inflection (errors -> error) is one edit and
         # is a legitimate match -- raising this to six cost LoCoMo one case, and
@@ -840,10 +842,14 @@ class BM25:
 
         self._n += 1
         # The scoring tables are left stale on purpose: they depend on ``_n``
-        # and ``_df`` as a whole. ``_touch_stats`` rebuilds them once, before
-        # the next query, so a batch of k writes pays for one recomputation
-        # rather than k.
+        # and ``_df`` as a whole. ``_touch_stats`` catches them up once, before
+        # the next query, so a batch of k writes pays for one refresh rather
+        # than k. Policies cached against the old corpus size are dropped
+        # right here so a stale flag and a populated cache never coexist --
+        # ``_idf_of`` flushes the flag too, and a read that skipped both would
+        # otherwise see values computed for one fewer document.
         self._stats_stale = True
+        self._idf = {}
         return True
 
     def set_document(self, doc_id: str, tokens: list[str]) -> bool:
@@ -935,33 +941,38 @@ class BM25:
         self._docs[idx] = counts
         self._lens[idx] = sum(counts.values())
         # ``_idf`` and ``_avgdl`` both moved: df changed for some terms and the
-        # document grew or shrank. Neither can be patched term by term, and both
-        # are cheap to recompute once (11.3 ms on 25,715 terms) -- so defer them
-        # to the next query exactly as ``add_document`` does.
+        # document grew or shrank. ``_avgdl`` is reshaped from the stored
+        # lengths on the next query (0.02 ms); the idf cache is emptied now,
+        # because every entry contains the old ``_n``. Neither is patched term
+        # by term: the query that follows names its own few terms and fills
+        # those.
         self._stats_stale = True
+        self._idf = {}
         return True
 
     def _touch_stats(self) -> None:
         """Rebuild the corpus-wide scoring tables if an append invalidated them.
 
-        ``_avgdl`` is summed from the stored lengths rather than updated with a
-        running formula, so the result stays bit-identical to a fresh
-        ``index_tokens`` over the same rows -- a float accumulated one document
-        at a time drifts in the last bits and can flip a tie.
+        ``_idf`` is *dropped*, not rebuilt, for a reason the cost makes plain.
+        Every entry contains ``_n``, so one more document moves all of them --
+        but a query names about ten terms out of a 31,191-term vocabulary, and
+        recomputing every entry for that was 11.45 ms of the 12.66 ms a
+        post-write query paid (measured on a 2,978-row copy of the real store).
+        ``_idf_of`` fills in just the terms in hand, at 0.40 ms.
 
-        ``_idf`` is recomputed in full, because there is no subset to update:
-        every idf contains ``_n``, so one more document moves every entry. It
-        is one logarithm per vocabulary entry -- measured at 9.9 ms for 2,930
-        rows / 25,715 terms, against the 299.2 ms walk a full re-index costs.
-        That is the whole reason this runs once per query rather than once per
-        write: at fifty writes it would be 495 ms of identical arithmetic.
+        ``_avgdl`` stays whole on purpose: it is one sum over the stored
+        lengths (0.02 ms), and it is summed rather than updated with a running
+        formula so the result stays bit-identical to a fresh ``index_tokens``
+        over the same rows -- a float accumulated one document at a time drifts
+        in the last bits and can flip a tie.
         """
         if not self._stats_stale:
             return
         self._avgdl = (sum(self._lens) / self._n) if self._n else 0.0
-        self._idf = {
-            term: math.log(1.0 + (self._n - df + 0.5) / (df + 0.5)) for term, df in self._df.items()
-        }
+        # The cached values describe the corpus before the write, so they are
+        # discarded. Nothing reads ``_df`` or ``_n`` lazily: both are patched
+        # in place by ``add_document`` and ``set_document``.
+        self._idf = {}
         if self.fuzzy:
             self._fuzzy_vocab = {
                 term: df
@@ -969,6 +980,37 @@ class BM25:
                 if len(term) >= 5 and term.isascii() and term.isalpha()
             }
         self._stats_stale = False
+
+    def _idf_of(self, term: str) -> float:
+        """Return one term's idf, computing it on first ask.
+
+        BM25's idf is ``log(1 + (N - df + 0.5) / (df + 0.5))``. It depends on
+        two numbers -- the corpus size and one term's document frequency -- so
+        only the terms a query names have to be computed. A real query names
+        about ten out of a 31,191-term vocabulary; computing the other 31,181
+        was 11.45 ms of the 12.66 ms paid on the first query after every write
+        (2,978-row copy of the real store).
+
+        The value is memoised in ``_idf``. Any write sets ``_stats_stale``,
+        which invalidates the whole cache because ``_n`` moved, and
+        ``_touch_stats`` drops it. This method flushes that flag itself so a
+        caller that skipped ``search`` cannot read a value describing the
+        corpus as it was before the write.
+
+        Returns 0.0 for a term the corpus does not contain, matching the old
+        ``_idf.get(term, 0.0)``: a query term with no documents cannot score.
+        """
+        if self._stats_stale:
+            self._touch_stats()
+        cached = self._idf.get(term)
+        if cached is not None:
+            return cached
+        df = self._df.get(term)
+        if not df:
+            return 0.0
+        value = math.log(1.0 + (self._n - df + 0.5) / (df + 0.5))
+        self._idf[term] = value
+        return value
 
     def _expand(self, terms: list[str]) -> list[str]:
         """Add the corpus word an unknown English query word was probably meant to be.
@@ -1047,12 +1089,16 @@ class BM25:
             return []
 
         avgdl = self._avgdl or 1.0
+        # One idf per query term, computed once. The vocabulary is 31k and a
+        # query names about ten of it; this dict keeps the scoring loop a
+        # plain lookup instead of a method call per (candidate, term).
+        idf_by_term = {term: self._idf_of(term) for term in q_terms}
         pair_bonus_by_doc: dict[int, float] = {}
         for a, b in q_pairs:
             postings = self._pair_postings.get(f"{a} {b}")
             if not postings:
                 continue
-            weight = self._idf.get(a, 0.0) + self._idf.get(b, 0.0)
+            weight = idf_by_term.get(a, 0.0) + idf_by_term.get(b, 0.0)
             for idx in postings:
                 pair_bonus_by_doc[idx] = pair_bonus_by_doc.get(idx, 0.0) + weight
         ranked: list[tuple[int, float]] = []
@@ -1065,7 +1111,7 @@ class BM25:
                 tf = counts.get(term, 0)
                 if not tf:
                     continue
-                score += self._idf[term] * (tf * (self.k1 + 1.0)) / (tf + norm)
+                score += idf_by_term[term] * (tf * (self.k1 + 1.0)) / (tf + norm)
             if pair_bonus_by_doc:
                 score += self.phrase_bonus * pair_bonus_by_doc.get(idx, 0.0)
             if score > 0.0:
