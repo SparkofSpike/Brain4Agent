@@ -3598,7 +3598,9 @@ value describing the previous corpus size. `search` builds one dict for its own
 query terms and the scoring loop does a plain lookup.
 
 **Result.** `_touch_stats` 12.66 ms -> 2.05-2.18 ms across five runs of the
-same probe, and it no longer scales with vocabulary size. First query after a
+same probe, and the idf part no longer scales with vocabulary size. The
+`_fuzzy_vocab` comprehension is still there and still O(vocabulary) -- D-053
+removes it. First query after a
 write: 5.18-5.80 ms against a 2.97-3.17 ms steady state (median of three
 independent trials per run, five runs), a 1.73-1.82x gap where the same code
 previously paid `12.66 + ~3.1` for that first query. One query fills 2 of
@@ -3644,3 +3646,97 @@ three cases, each observed failing before the implementation changed:
 The probes behind these numbers are local scratch and are not committed:
 `stats_cost_probe.py`, `stats_breakdown_probe.py`, `stats_after_probe.py`,
 `idf_split_probe.py`, `index_equiv_probe.py`.
+
+## D-053 the fuzzy table is built on first use, not on every write
+
+D-052 removed the idf walk from `_touch_stats` and claimed the refresh "no longer
+scales with vocabulary size". Half true: the `_fuzzy_vocab` comprehension stayed,
+and it is the same shape of walk -- `for term, df in self._df.items()` filtered
+down to 2,114 ASCII words. `BM25`'s `fuzzy` defaults to `False`, but `store.py`
+constructs its index with `fuzzy=True`, so the production write path paid it
+after every append.
+
+**Measured.** 2,979-row copy of the real store, 31,191 terms. `_touch_stats`
+whole is 2.07-2.11 ms (median of five), and the fuzzy comprehension alone is
+2.06-2.11 ms of that. The `_avgdl` sum that remains is 0.01 ms.
+
+**Who reads the table.** `_expand` is the only consumer, and it walks the table
+for a term only after passing four guards: the term must be absent from `_df`,
+at least six characters, ASCII, and alphabetic. A Chinese query word fails the
+ASCII guard. Three real Chinese queries from this store -- "中文查询为什么搜不到记忆",
+"这个项目当初为什么选 SQLite", "上次说的那个性能问题怎么修的" -- contribute 5, 5 and 8
+terms respectively, and **0** of those terms reach the walk. Every write was
+paying 2 ms to build a table the next query would not read.
+
+**Decision.** `_fuzzy_vocab` becomes `None` until something asks for it.
+`_touch_stats` and `index_tokens` set it to `None` rather than build it;
+`_fuzzy_candidates()` builds it once and keeps it until the next write clears
+it. `None` means "not built" and `{}` means "built, and the corpus has no
+candidates" -- the distinction matters, because `_expand` must not mistake the
+first for the second and silently drop the whole correction path. The guard in
+`_expand` moved from `if not self._fuzzy_vocab` (which would have treated `None`
+as "nothing to do") to `if not self.fuzzy`.
+
+**Result.** `_touch_stats` 2.08 ms -> 0.01 ms. First query after one append:
+3.10 ms against a 3.05 ms steady state, a 1.02x gap where D-052 measured
+1.73-1.82x. A Chinese query leaves `_fuzzy_vocab` as `None` after the call, which
+is the whole point.
+
+**Equivalence is checked, not assumed.** For the same 2,978 rows, first-use
+build against an eager build with identical parameters: keys, values and
+iteration order all identical, 2,114 entries. Six misspellings through both
+paths, lazy == eager on every one:
+
+```
+retreival -> retrieval   databse -> database    memoires -> (nothing)
+campign   -> (nothing)   memoriess -> (nothing)  databeses -> (nothing)
+```
+
+`memoires` expands to nothing in both, and that is correct rather than a gap:
+production builds the index with `normalize=stem_term`, so the corpus holds
+`memory` (df 54) and never `memories`. The first version of this probe compared
+against an identity-normalised index and reported a disagreement here; the
+probe was wrong, the code was right. Worth writing down, because "lazy build
+disagrees with eager build" is exactly the shape of a real defect and the cheap
+explanation happened to be the true one.
+
+Two properties beyond the probe: incremental maintenance stays rank-identical to
+a full rebuild (289 queries, `ranked lists differing: 0`), and an empty corpus
+yields `_fuzzy_candidates() == {}` with `_expand` a clean no-op -- the case that
+would break if `None` and `{}` were conflated.
+
+Ranking unchanged: Chinese benchmark hit@1 0.9500 / hit@5 1.0000 / hit@10 1.0000
+/ MRR 0.9613, abstention 12/19; PMB 42/43 74/77. 525 tests pass.
+
+**Tests.** `TestFuzzyVocabularyIsBuiltOnFirstUse` in
+`tests/test_incremental_index.py`, six cases. They pin *when the table exists*,
+not milliseconds: a timing bound would pass on a fast machine with the eager
+build still in place.
+
+- *indexing leaves the table unbuilt* -- `index_tokens` ends with `None`.
+- *a Chinese query does not build it* -- the path the deferral saves.
+- *a misspelling still expands* -- deferral must not amputate the correction
+  path it defers.
+- *a write drops a built table* -- a stale table is a wrong answer.
+- *an empty corpus differs from an unbuilt table* -- `None` vs `{}`.
+- *first use equals an eager build* -- pins equivalence, not laziness; it is
+  what would catch a deferral that dropped a term or mixed the filters.
+
+Five of the six were observed failing before the fix: restoring the eager build
+at all four sites (`index_tokens`, `_touch_stats`, and the two invalidation
+lines) turned
+`test_indexing_leaves_the_table_unbuilt`,
+`test_a_chinese_query_does_not_build_the_table`,
+`test_a_misspelled_word_builds_the_table_and_still_expands`,
+`test_a_write_drops_a_table_that_was_already_built` and
+`test_an_empty_corpus_is_not_the_same_as_an_unbuilt_table` red, and left only
+the equivalence case green. The first attempt restored `_touch_stats` alone and
+turned exactly one test red -- the `index_tokens` path had already reset
+`_stats_stale`, so the query never reached `_touch_stats`. That is worth
+recording: a partial mutation looks like a weak test suite when it is a weak
+mutation.
+
+**Probes are local scratch and not committed**: `d053_verify_probe.py`,
+`d053_keys_probe.py`, `stats_after_probe.py`, `d053_mutation_probe.py` (the
+red/green check above).
+
