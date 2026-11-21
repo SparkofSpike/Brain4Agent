@@ -2865,3 +2865,47 @@ print([n for (n,) in c.execute(
 
 Run it on an idle machine: an earlier draft of a D-042 latency number was
 measured while benchmarks ran in parallel and was wrong by 2x.
+
+---
+
+## D-044 Explicit corrections are reachable through MCP
+
+**Context.** Recording an initial test count and its later correction through
+MCP left recall returning the old count. The store already supported
+`supersede(old, new)`, but MCP exposed neither that operation nor memory IDs.
+An agent could append the correction but could not identify it as a replacement.
+
+**Decision.** Add `b4a_supersede(old_id, new_id)` over the existing store method.
+Remember, recall and session expose memory IDs; session turns also show the
+replacement link. The caller chooses which fact is replaced, and both turns
+remain stored. Cycles are refused before changing the store.
+
+**Measured.** Run as `tests/test_mcp_server.py::test_correct_memory_through_mcp`
+and reproduced by hand against this store. A query for "filesystem"
+initially matches the note recorded first; after `b4a_supersede`, the same
+query returns the replacement session and names its `memory_id`, while
+`b4a_session` on the original still returns its own text with
+`superseded_by` pointing at the replacement. Three properties were checked
+separately because each is a silent-wrong-answer bug if it breaks:
+
+- Cycles. `_current(new_id, stop_at=old_id)` walks the target chain before
+  any write, so a link that would close a loop is refused with the store
+  unchanged. Verified at length: an A->B->C chain refuses C->A and B->A,
+  a self-link is refused, and a 100-node chain refuses its closing link.
+  The same walker already returned None on a corrupt chain, so a hand-edited
+  cycle makes search return fewer rows rather than hang.
+- Idempotence. Replaying the same `(old, new)` pair five times leaves the
+  replacement's token column at 17 terms, unchanged: `dict.fromkeys` in
+  `supersede()` deduplicates the inherited vocabulary.
+- Term inheritance (D-027) still applies. "main store is MySQL" superseded by
+  "migrated to PostgreSQL" is matched by the query "main store", which the
+  new text does not contain.
+
+Only the MCP surface changed; the retrieval algorithm is untouched, which the
+unchanged Chinese benchmark confirms (hit@1 0.9500, hit@5 1.0000, MRR 0.9613).
+
+The cost is linear in chain length, not constant: every new link walks the
+target chain once. 100 nodes measure as instant, and the store's 2,910 rows
+are single-turn sessions, so this does not bite today. It is written down
+here so nobody assumes the check is O(1) when a future caller builds long
+chains.
