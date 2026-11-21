@@ -116,15 +116,22 @@ imported 4 turns across 2 sessions
 }}}
 ```
 
-ツールは五つ:
+ツールは六つ:
 
 | ツール | 用途 |
 |---|---|
 | `b4a_remember` | 1 ターン保存し、セッション ID を返す |
+| `b4a_supersede` | 古い記憶を既存の修正で置き換える。履歴は残る |
 | `b4a_recall` | 検索。`corpus_missing` とセッションごとの `missing_terms` を返す |
 | `b4a_ask` | 検索と回答を一度に。モデルが必要で、未設定ならそう言う |
 | `b4a_session` | セッション全体を順に読む |
 | `b4a_stats` | 件数 |
+
+事実を修正するには、まず `b4a_remember` で置き換える内容を保存し、
+`old_id` と `new_id` を添えて `b4a_supersede` を呼ぶ。記憶 ID は
+`b4a_remember` が返し、検索結果では `memory_id`、セッションのターンでは `id`
+という名前で現れる。古い言い回しで検索しても、検索は置き換え先を指す。
+`b4a_session` は両方のターンを保ち、古いほうに `superseded_by` を示す。
 
 同じライブラリはエージェント [skill](integrations/) としても配布している。
 

@@ -116,15 +116,21 @@ imported 4 turns across 2 sessions
 }}}
 ```
 
-五个工具：
+六个工具：
 
 | 工具 | 用途 |
 |---|---|
 | `b4a_remember` | 存一轮；返回 session id |
+| `b4a_supersede` | 用一条已有的修正替换一条过时的记忆；保留历史 |
 | `b4a_recall` | 搜索；返回会话，带 `corpus_missing` 和每条会话的 `missing_terms` |
 | `b4a_ask` | 检索并一步作答；需要模型，没配置时会明说 |
 | `b4a_session` | 按顺序读完整会话 |
 | `b4a_stats` | 计数 |
+
+要更正一条事实，先用 `b4a_remember` 存下替代内容，再带 `old_id` 和
+`new_id` 调用 `b4a_supersede`。记忆 ID 由 `b4a_remember` 返回，在检索证据里
+叫 `memory_id`，在会话轮次里叫 `id`。即使查的是旧措辞，检索也会指向替代
+记忆；`b4a_session` 保留两轮，并在旧的那轮上显示 `superseded_by`。
 
 同一个库也打包成了 agent [skill](integrations/)。
 
@@ -422,7 +428,7 @@ hit@10 已经饱和；只有 hit@1 和 MRR 有区分度。
 切块检索（D-037）、用 store 自己的分词器跑 LongMemEval（D-037）。
 
 发布历史见 [CHANGELOG.md](CHANGELOG.md)。[决策日志](docs/decisions.md)记录了
-43 条；[研究笔记](docs/research.md)和[版图分析](docs/landscape.md)覆盖周边领域。
+44 条；[研究笔记](docs/research.md)和[版图分析](docs/landscape.md)覆盖周边领域。
 
 ## 参与贡献
 
