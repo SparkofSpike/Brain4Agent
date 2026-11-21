@@ -3565,3 +3565,74 @@ unchanged: hit@1 0.9500 / hit@5 1.0000 / hit@10 1.0000 / MRR 0.9613, abstention
 - *Guard the flag with "only dirty if not already dirty".* That is what already
   happens -- the rebuild lands on the next call, once -- but "once" is still
   once per *run* of links, which is the number that was wrong.
+
+## D-052 idf is a function of the query, so compute it per query
+
+D-049 through D-051 removed three rebuilds from the write path but left one
+corpus-wide table being rebuilt lazily: `_touch_stats` recomputed idf for the
+whole vocabulary on the first query after any write. It was kept on the
+argument that "every idf contains `_n`, so one more document moves all of them"
+-- true, and irrelevant.
+
+**Measured.** 2,978-row copy of the real store, 31,133 terms. A steady-state
+search is 3.11 ms (median of five). The first query after one append paid
+12.66 ms, and `_touch_stats` alone was that whole number:
+
+```
+avgdl (sum of stored lens)             0.02 ms
+idf over full vocab (dict + log)      11.45 ms
+fuzzy_vocab comprehension              2.08 ms
+idf for 10 terms (a real query)        0.40 ms
+```
+
+The last line is the whole point: a query names about ten terms out of 31,133.
+Computing the other 31,123 is 11.45 ms spent to answer a question nobody asked,
+once per write.
+
+**Decision.** `_idf` becomes a cache filled on demand. `index_tokens` leaves it
+empty; `add_document` and `set_document` empty it (they already set
+`_stats_stale`); `_touch_stats` keeps `_avgdl` and `_fuzzy_vocab` and no longer
+touches idf. `_idf_of(term)` computes one value and memoises it, flushing the
+stale flag itself so a caller that never went through `search` cannot read a
+value describing the previous corpus size. `search` builds one dict for its own
+query terms and the scoring loop does a plain lookup.
+
+**Result.** `_touch_stats` 12.66 ms -> 2.05 ms, and it no longer scales with
+vocabulary size. First query after a write: 5.51 ms against a 3.03 ms steady
+state (median of three independent trials), 1.82x instead of 4.07x. One query
+fills 2 of 31,133 idf entries.
+
+Ranking is unchanged, and that is checked rather than assumed. 289 queries over
+the same 2,978 rows, incremental maintenance against a full `_reload()`:
+`ranked lists differing: 0`. Chinese benchmark identical at hit@1 0.9500 /
+hit@5 1.0000 / hit@10 1.0000 / MRR 0.9613, abstention 12/19; PMB 42/43 74/77.
+
+**Rejected: splitting the logarithm.** The obvious way to make every entry
+updatable in O(1) is `log(1 + (N - df + 0.5) / (df + 0.5))` ==
+`log(N + 1) - log(df + 0.5)`, which separates the corpus term from the df term
+and would let `_n` move without touching df-dependent parts. Checked on 15,107
+(N, df) pairs over 212 distinct df values:
+
+```
+bit-identical: 8451   differing: 6656   worst absolute difference: 3.553e-15
+```
+
+44% of entries move in the last bits. Ties in this index are broken by insertion
+order, so a last-bit flip reorders candidates -- the same class of defect that
+made uuid tie-breaking unacceptable. The formula stays exactly as it was, and
+only the *when* changed.
+
+**Tests.** `TestIdfIsComputedOnDemand` in `tests/test_incremental_index.py`,
+three cases, each observed failing before the implementation changed:
+
+- *indexing does not build the table.* Failed with `Left contains 51 more items`
+  against `_idf == {}`.
+- *a refresh after a replacement touches only query terms.* Failed with
+  `assert 203 <= 4`.
+- *a lazy value equals the full recomputation.* Passed before the change --
+  deliberately, because it pins equivalence and not laziness. It is what would
+  catch the rejected split if someone reintroduced it.
+
+The probes behind these numbers are local scratch and are not committed:
+`stats_cost_probe.py`, `stats_breakdown_probe.py`, `stats_after_probe.py`,
+`idf_split_probe.py`, `index_equiv_probe.py`.
