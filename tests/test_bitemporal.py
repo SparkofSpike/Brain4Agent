@@ -229,6 +229,76 @@ class TestAsOf:
             "deploy moved to 198.51.100.7",
         ], september
 
+    def test_expand_refs_respects_the_belief_it_is_asked_about(self, store: MemoryStore) -> None:
+        """The expansion path must honour the transaction axis, not only validity.
+
+        D-047 had to build its refs case twice: the first draft passed 476 tests
+        with the `as_of` guard removed, because refs are expanded *after*
+        ranking, so no ordinary query ever arrives through that path. This is
+        the same guard on the other axis, and it is the same hazard: without the
+        date on `_with_refs`, the belief that was held in July is dropped and the
+        correction nobody had heard of yet leaks in.
+
+        Both directions are asserted because one read produces them together.
+        """
+        hub = store.add(
+            "deploy runbook lives here",
+            session_id="hub",
+            valid_from="2026-01-15",
+            known_from="2026-01-15",
+        )
+        before = store.add(
+            "deploy target is 192.0.2.10",
+            session_id="old",
+            valid_from="2026-01-15",
+            known_from="2026-01-15",
+        )
+        after = store.add(
+            "deploy moved to 198.51.100.7",
+            session_id="new",
+            valid_from="2026-06-01",
+            known_from="2026-08-10",
+        )
+        store.link(hub, [before, after])
+        store.supersede(before, after)
+
+        # "runbook" matches only the hub, so both refs arrive by expansion and
+        # the assertion is about the axis, not about ranking.
+        july = _results(store, "runbook", known_as_of="2026-07-01", expand_refs=True)
+        assert july == [
+            "deploy runbook lives here",
+            "deploy target is 192.0.2.10",
+        ], july
+
+        september = _results(store, "runbook", known_as_of="2026-09-01", expand_refs=True)
+        assert september == [
+            "deploy runbook lives here",
+            "deploy moved to 198.51.100.7",
+        ], september
+
+        # Both axes at once, in the two directions that disagree: true-then but
+        # not believed-then drops the ref, and believed-then but not true-then
+        # drops it too. A single-axis guard cannot tell these apart.
+        true_then_believed_now = _results(
+            store,
+            "runbook",
+            as_of="2026-03-01",
+            known_as_of="2026-09-01",
+            expand_refs=True,
+        )
+        assert true_then_believed_now == ["deploy runbook lives here"], true_then_believed_now
+
+        believed_then_not_true_then = _results(
+            store,
+            "runbook",
+            as_of="2026-09-01",
+            known_as_of="2026-07-01",
+            expand_refs=True,
+        )
+        assert believed_then_not_true_then == ["deploy runbook lives here"], (
+            believed_then_not_true_then
+        )
+
     def test_no_as_of_keeps_the_current_behaviour(self, store: MemoryStore) -> None:
         """The default read must be untouched: this is the published baseline."""
         old = store.add("deploy target is 192.0.2.10", session_id="old", valid_from="2026-01-15")

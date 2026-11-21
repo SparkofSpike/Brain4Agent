@@ -3864,7 +3864,23 @@ then both axes, then `as_of` alone, then `known_as_of` alone. The test
 `test_an_empty_known_as_of_result_names_the_right_cause` was written first and
 failed with `assert 'shares any term' not in 'no session ...th the query'`.
 
+**A test that could not fail was added to, and then made able to fail.**
+D-047's last entry is the one worth repeating: the `as_of` guard in
+`_with_refs` passed 476 tests with the mutation applied, because refs are
+expanded *after* ranking and no ordinary query reaches that path. The same
+hazard existed here and the first cut of this feature had no test on the
+transaction side of it either. `test_expand_refs_respects_the_belief_it_is_
+asked_about` was written to reach it, and then verified the only way that
+counts: `_with_refs` was changed to forward `as_of` and drop `known_as_of`,
+the suite went red on exactly one case (`AssertionError:
+['deploy runbook lives here'] == ['deploy runbook lives here', 'deploy target
+is 192.0.2.10']`), and the line was restored. It asserts both directions at
+once, because one read produces them together: the belief held in July is
+dropped and the correction nobody had heard of yet leaks in.
+
 **Probes are local scratch and not committed**: `d054_tests_probe.py`,
+`d054_refs_probe.py` (the five-scenario walk through both axes on the refs
+path), `d054_mutate_refs.py` (the red/green check above),
 `d054_guard_probe.py`, `d054_note_mutation_probe.py` -- named rather than
 pointed at, following D-053.
 
