@@ -50,6 +50,7 @@ class TestHandshake:
         assert names == {
             "b4a_remember",
             "b4a_supersede",
+            "b4a_unsupersede",
             "b4a_recall",
             "b4a_ask",
             "b4a_session",
@@ -229,6 +230,44 @@ class TestTools:
         assert "project:brain4agent" in row["tags"]
         assert row["created_at"]
         assert row["kind"] == "raw"
+
+    def test_recall_row_names_the_row_its_score_came_from(self, server: Server) -> None:
+        """A redirected hit carries a score the returned row did not earn (D-045).
+
+        Without ``score_source`` a row showing score 1.10 beside coverage 0.00 is
+        unreadable: the caller has no way to tell that the number belongs to the
+        memory that was replaced. The field is empty when nothing was redirected,
+        so an ordinary hit does not carry a redundant pointer.
+        """
+        call(
+            server,
+            "b4a_remember",
+            {
+                "content": "kubernetes ingress kubernetes ingress controller config",
+                "session_id": "old",
+            },
+        )
+        call(
+            server,
+            "b4a_remember",
+            {
+                "content": "switched the deployment tool",
+                "session_id": "new",
+            },
+        )
+        old = json.loads(text_of(call(server, "b4a_session", {"session_id": "old"})))[0]["id"]
+        new = json.loads(text_of(call(server, "b4a_session", {"session_id": "new"})))[0]["id"]
+        call(server, "b4a_supersede", {"old_id": old, "new_id": new})
+        row = json.loads(
+            text_of(call(server, "b4a_recall", {"query": "kubernetes ingress controller"}))
+        )["evidence"][0]
+        assert row["memory_id"] == new
+        assert row["score_source"] == old
+
+    def test_recall_row_has_no_score_source_without_a_redirect(self, server: Server) -> None:
+        call(server, "b4a_remember", {"content": "主库是 PostgreSQL"})
+        row = json.loads(text_of(call(server, "b4a_recall", {"query": "主库"})))["evidence"][0]
+        assert row["score_source"] == ""
 
     def test_recall_reports_missing_terms(self, server: Server) -> None:
         """The whole reason this server exists: say which word is absent."""

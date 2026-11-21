@@ -122,6 +122,21 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "b4a_unsupersede",
+        "description": (
+            "Undo a replacement link: make the old memory current again. Pass the "
+            "old_id that was replaced. Restores retrieval, not the vocabulary the "
+            "replacement inherited -- that merge is one-way."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "old_id": {"type": "string", "description": "Memory whose link to undo."},
+            },
+            "required": ["old_id"],
+        },
+    },
+    {
         "name": "b4a_recall",
         "description": (
             "Search long-term memory. Returns ranked sessions with coverage, plus two "
@@ -246,6 +261,8 @@ class Server:
             return self._remember(args)
         if name == "b4a_supersede":
             return self._supersede(args)
+        if name == "b4a_unsupersede":
+            return self._unsupersede(args)
         if name == "b4a_recall":
             return self._recall(args)
         if name == "b4a_ask":
@@ -330,6 +347,14 @@ class Server:
             raise _ToolError("old_id and new_id must identify existing memories")
         return _text(json.dumps({"old_id": old_id, "new_id": new_id}))
 
+    def _unsupersede(self, args: dict[str, Any]) -> dict[str, Any]:
+        old_id = _arg_str(args, "old_id")
+        if not old_id:
+            raise _ToolError("old_id must not be empty")
+        if not self.store.unsupersede(old_id):
+            raise _ToolError("old_id must identify a superseded memory")
+        return _text(json.dumps({"old_id": old_id, "superseded_by": None}))
+
     def _evidence_row(self, evidence: Any) -> dict[str, Any]:
         """One result row, with the metadata a caller needs to judge it.
 
@@ -344,6 +369,9 @@ class Server:
             "memory_id": memory.id,
             "session_id": evidence.session_id,
             "score": round(evidence.score, 3),
+            # Which memory the score was computed against, when it differs from
+            # the row this result resolved to. Empty on an unredirected hit.
+            "score_source": getattr(evidence, "score_source", ""),
             "coverage": evidence.coverage,
             "missing_terms": evidence.missing_terms,
             "tags": list(memory.tags),
