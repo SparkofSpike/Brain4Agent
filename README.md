@@ -473,9 +473,9 @@ unambiguous.
 | Capability | Status here |
 |---|---|
 | Structured memory (typed facts, preferences, entities) | **Partial.** `kind` is a free-form label, `tags` are scopes, `refs` are links. No schema, no validation. |
-| Temporal / graph memory (validity windows, relation evolution) | **Not built.** `created_at` and `superseded_by` only; no validity interval, no query-time traversal. One-hop `refs` scores 4/4 on PrecisionMemBench. |
+| Temporal / graph memory (validity windows, relation evolution) | **Partial.** Facts carry a half-open `[valid_from, valid_to)` window and `search(..., as_of=)` answers a past-tense question from the era's rows (D-047); `supersede` closes the old window at the replacement's start. What is missing is the graph: one-hop `refs` (4/4 on PrecisionMemBench), no relation evolution across hops and no query-time traversal (D-024). |
 | Conflict resolution | **Built.** `supersede(old, new)`; the replaced memory stops surfacing. PrecisionMemBench supersession category: 3/3. |
-| Write-path deduplication / pattern extraction | **Not built.** Extraction exists (`remember()`) and is **off by default** (D-023). |
+| Write-path deduplication / pattern extraction | **Not built.** Extraction exists (`remember()`) and is **off by default** (D-023). Near-duplicates are reported by `duplicates_of`, never merged (D-028). |
 | Multi-retriever fusion | **Not built.** One retriever: BM25. |
 | Forgetting / consolidation | **Crude.** `prune(keep_sessions=N)` is recency-based size control; `decay` and `prune_by_weight` add a weight signal. Recovering a noisy corpus needs deleting 95% of it (D-022). |
 | Cross-session aggregation | **Not built.** |
@@ -500,8 +500,16 @@ in one passage (D-042) — LoCoMo hit@1 0.6826 → 0.7054 and MRR 0.7784 → 0.7
 with the Chinese benchmark, PrecisionMemBench, LongMemEval and keyword queries
 against the real store all measured unchanged.
 
+**New:** a fact is true for a window, not forever. `add(...)` takes
+`valid_from`, `supersede` closes the replaced window at the replacement's start
+rather than at `now()`, and `search(..., as_of=)` ranks only what was live at
+that instant (D-047). The window is half-open, so the switch instant belongs to
+exactly one fact, and an empty dated result says "as of" only when the corpus
+really held the word — the same split D-018 spent 27 false refusals separating.
+
 **Not built:** cross-session synthesis, multimodal, schema on `kind`,
-multi-retriever fusion, a recall scheduler, time-decayed forgetting.
+multi-retriever fusion, a recall scheduler, time-decayed forgetting,
+query-time traversal across `refs`.
 
 **Measured and rejected:** query-time graph traversal (D-024), write-time
 extraction (D-023), chunking LoCoMo sessions for retrieval, running LongMemEval
@@ -509,7 +517,7 @@ on the store's own tokenisers (D-037), chunking LoCoMo sessions (D-037),
 minimum-span and early-position re-ranks (D-042).
 
 Release history is in [CHANGELOG.md](CHANGELOG.md). The
-[decision log](docs/decisions.md) records 45 entries; the
+[decision log](docs/decisions.md) records 53 entries; the
 [research notes](docs/research.md) and [landscape analysis](docs/landscape.md)
 cover the field.
 

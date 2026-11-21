@@ -3706,7 +3706,7 @@ yields `_fuzzy_candidates() == {}` with `_expand` a clean no-op -- the case that
 would break if `None` and `{}` were conflated.
 
 Ranking unchanged: Chinese benchmark hit@1 0.9500 / hit@5 1.0000 / hit@10 1.0000
-/ MRR 0.9613, abstention 12/19; PMB 42/43 74/77. 525 tests pass.
+/ MRR 0.9613, abstention 12/19; PMB 42/43 74/77. 528 tests pass.
 
 **Tests.** `TestFuzzyVocabularyIsBuiltOnFirstUse` in
 `tests/test_incremental_index.py`, six cases. They pin *when the table exists*,
@@ -3722,7 +3722,28 @@ build still in place.
 - *first use equals an eager build* -- pins equivalence, not laziness; it is
   what would catch a deferral that dropped a term or mixed the filters.
 
-Five of the six were observed failing before the fix: restoring the eager build
+`TestFuzzyOffNeverBuildsTheTable` adds three more, and they exist because the
+first version of the guard was ambiguous about *what* it read. `_expand` now
+checks `self.fuzzy`; it used to check `self._fuzzy_vocab`, which coincidentally
+behaves the same on a fresh index (both falsy) and diverges once anything has
+built the table. `store.py` builds with `fuzzy=True` and the benchmarks build
+bare `BM25()`, so the non-fuzzy case is real, not hypothetical:
+
+- *a bare index does not expand or build* -- every guard the walk needs is
+  satisfied by 'retreival', so only the flag can stop it, and the table must
+  still be `None` afterwards.
+- *a bare index does not expand even with a built table* -- the case that
+  actually separates flag from state. Mutating the guard back to
+  `if not self._fuzzy_vocab` turned exactly this one (plus the two older
+  expansion cases) red; restored, it is green.
+- *a bare index invents no correction in results* -- the observable half,
+  through `search`, with the default `query_fn`. An earlier draft passed
+  `query_fn=lambda t: t`, which returns a *string* and makes `search` iterate it
+  character by character; the empty result looked like fuzzy behaviour and was
+  a bad test. That one cost a red run and is written down so the next reader
+  does not repeat the misreading.
+
+Five of the six original cases were observed failing before the fix: restoring the eager build
 at all four sites (`index_tokens`, `_touch_stats`, and the two invalidation
 lines) turned
 `test_indexing_leaves_the_table_unbuilt`,
