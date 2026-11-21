@@ -105,6 +105,12 @@ class Evidence:
     # but the credit belongs to the row that is current. Kept after
     # ``possible_duplicates`` so the fifth positional field does not change.
     matched_memory_id: str = ""
+    # The memory whose text produced ``score``. Empty when the hit was not
+    # redirected, because then it is ``matched_memory_id`` and saying so twice
+    # would be noise. On a superseded hit this names the *old* row: D-027 keeps
+    # its score, and a caller looking at ``score 7.49`` beside ``coverage 0.00``
+    # needs to know which memory earned the number (D-045).
+    score_source: str = ""
 
     @property
     def session_id(self) -> str:
@@ -249,6 +255,7 @@ def build_evidence(
     id_to_session: dict[str, str],
     sessions_searched: int,
     top_k: int,
+    score_sources: dict[str, str] | None = None,
 ) -> SearchResult:
     """Turn ranked memory ids into ranked session evidence.
 
@@ -325,6 +332,7 @@ def build_evidence(
                 coverage=round(covered / total_weight, 4),
                 missing_terms=missing,
                 matched_memory_id=memory_id,
+                score_source=(score_sources or {}).get(memory_id, ""),
             )
         )
         if len(evidence) >= top_k:

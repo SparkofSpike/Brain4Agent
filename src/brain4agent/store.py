@@ -899,6 +899,11 @@ class MemoryStore:
             raise ValueError(f"top_k must be at least 1, got {top_k}")
         self._ensure_fresh()
 
+        # Which memory each score actually belongs to, for the rows that were
+        # redirected to a replacement. Empty on the unfiltered path, where no
+        # redirect happens.
+        score_sources: dict[str, str] = {}
+
         filtering = tags is not None or kinds is not None or not include_superseded or expand_refs
         if filtering:
             # Filtering after a fixed top_k*3 window silently empties the result
@@ -922,6 +927,11 @@ class MemoryStore:
                     continue
                 seen.add(target)
                 hits.append((target, score))
+                if target != mid:
+                    # The score belongs to ``mid`` -- that row is what matched.
+                    # Recorded here rather than inferred later because the fold
+                    # step keeps only one hit per session and would lose it.
+                    score_sources[target] = mid
         else:
             # Fold needs to see a session's other turns, so the candidate window
             # is wider than top_k: at top_k*3 a session's matching turns could
@@ -946,6 +956,7 @@ class MemoryStore:
                     id_to_session=self._id_to_session,
                     sessions_searched=self.sessions,
                     top_k=len(hits),
+                    score_sources=score_sources,
                 )
             )
 
@@ -959,6 +970,7 @@ class MemoryStore:
                 id_to_session=self._id_to_session,
                 sessions_searched=self.sessions,
                 top_k=top_k,
+                score_sources=score_sources,
             )
         )
 
@@ -1212,7 +1224,9 @@ class MemoryStore:
         # Terms, not content: the old row's token column already carries anything
         # it inherited, so a chain A -> B -> C passes A's vocabulary through C
         # without re-segmenting the whole history each time.
-        row = self._db.execute("SELECT tokens FROM memories WHERE id = ?", (old_id,)).fetchone()
+        row = self._db.execute(
+            "SELECT tokens, tags FROM memories WHERE id = ?", (old_id,)
+        ).fetchone()
         inherited = (row[0] if row else "").split()
         if inherited:
             cur = self._db.execute("SELECT tokens FROM memories WHERE id = ?", (new_id,)).fetchone()
@@ -1223,8 +1237,49 @@ class MemoryStore:
             with self._db:
                 self._db.execute("UPDATE memories SET tokens = ? WHERE id = ?", (merged, new_id))
 
+        # The replacement also inherits the old memory's tags, for the same reason
+        # it inherits the terms (D-045). A scope label is how a caller says which
+        # memories may answer this question; dropping it on the redirect made the
+        # correction invisible from the scope that used to hold it -- the same
+        # failure D-027 fixed for words. Tags are additive and the duplicate rule
+        # is the token one, so a chain still converges.
+        inherited_tags = (row[1] if row and row[1] else "").split()
+        if inherited_tags:
+            cur = self._db.execute("SELECT tags FROM memories WHERE id = ?", (new_id,)).fetchone()
+            existing_tags = (cur[0] if cur and cur[0] else "").split()
+            merged_tags = " ".join(dict.fromkeys([*existing_tags, *inherited_tags]))
+            with self._db:
+                self._db.execute("UPDATE memories SET tags = ? WHERE id = ?", (merged_tags, new_id))
+
         with self._db:
             self._db.execute("UPDATE memories SET superseded_by = ? WHERE id = ?", (new_id, old_id))
+        self._dirty = True
+        return True
+
+    def unsupersede(self, old_id: str) -> bool:
+        """Undo ``old_id``'s link to its replacement.
+
+        Returns False when the id is unknown or was not superseded, rather than
+        raising: a caller undoing a cleanup after a crash should not have to
+        tell "nothing to undo" from "already undone".
+
+        What this does *not* undo: the terms and tags the replacement inherited
+        when the link was made. Both are additive merges into the replacement's
+        own columns, and the pre-link values were not recorded, so removing them
+        here would be guessing -- it could delete a tag the replacement carried
+        before the link ever existed. They are left in place and documented as
+        one-way (D-045); a caller that needs them gone has to say which ones.
+
+        History stays consistent either way: ``superseded_by`` is the only field
+        search reads to resolve a hit, so clearing it makes the old memory current
+        again and the inherited vocabulary becomes harmless surplus.
+        """
+        self._ensure_fresh()
+        mem = self._by_id.get(old_id)
+        if mem is None or not mem.superseded_by:
+            return False
+        with self._db:
+            self._db.execute("UPDATE memories SET superseded_by = NULL WHERE id = ?", (old_id,))
         self._dirty = True
         return True
 
