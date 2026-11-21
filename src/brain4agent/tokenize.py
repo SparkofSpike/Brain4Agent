@@ -955,7 +955,7 @@ class BM25:
 
         ``_idf`` is *dropped*, not rebuilt, for a reason the cost makes plain.
         Every entry contains ``_n``, so one more document moves all of them --
-        but a query names about ten terms out of a 31,191-term vocabulary, and
+        but a query names about ten terms out of a 31,133-term vocabulary, and
         recomputing every entry for that was 11.45 ms of the 12.66 ms a
         post-write query paid (measured on a 2,978-row copy of the real store).
         ``_idf_of`` fills in just the terms in hand, at 0.40 ms.
@@ -987,7 +987,7 @@ class BM25:
         BM25's idf is ``log(1 + (N - df + 0.5) / (df + 0.5))``. It depends on
         two numbers -- the corpus size and one term's document frequency -- so
         only the terms a query names have to be computed. A real query names
-        about ten out of a 31,191-term vocabulary; computing the other 31,181
+        about ten out of a 31,133-term vocabulary; computing the other 31,123
         was 11.45 ms of the 12.66 ms paid on the first query after every write
         (2,978-row copy of the real store).
 

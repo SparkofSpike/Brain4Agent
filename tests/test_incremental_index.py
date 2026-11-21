@@ -496,7 +496,7 @@ class TestIdfIsComputedOnDemand:
     Every idf entry contains ``_n``, so one append or replacement moves all of
     them, and the refresh was a logarithm per vocabulary entry. A query reads
     ten terms. Measured on a 2,978-row copy of the real store: 11.45 ms to
-    rebuild the 31,191-term table, 0.40 ms to compute the ten terms a real
+    rebuild the 31,133-term table, 0.40 ms to compute the ten terms a real
     query actually touches -- and 12.66 ms was paid on the first query after
     every ``supersede``.
 
