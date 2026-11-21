@@ -3325,3 +3325,95 @@ duplicate id. `bench.zh.e2e` unchanged at hit@1 0.9500 / hit@5 1.0000 /
 hit@10 1.0000 / MRR 0.9613, abstention 12/19; `bench.zh.missing_terms_signal`
 keep 0.875 / refuse 0.632; `bench.storage.probe` reports 13.3 ms for the
 query after a write where HEAD reports 391.8. Test suite 503 passed.
+
+## D-050 A correction patches one index entry instead of rebuilding the index
+
+**Context.** D-046 removed the rebuild from the link *loop* and D-049 removed it
+from `add()`, but both left the same peak standing: `supersede` closed by setting
+`_dirty = True`, so the next search after a correction paid a whole-corpus walk.
+D-046 called that "once, on the next search"; measured on a 2,930-row copy
+(`supersede_cost.py`, median of 3, warm) it was the dominant cost in the
+correct-a-then-ask cycle:
+
+```
+                                    first search after      steady state
+supersede        0.5 ms                  368.8 ms              2.2 ms
+unsupersede      0.2 ms                  375.9 ms              2.2 ms
+```
+
+The median of three hides this: the peak is a single sample and only shows up
+when you read the per-round list (`['2.1', '2.4', '13.4']`), which is why the
+probe prints both.
+
+**Decision.** `BM25.set_document(doc_id, tokens) -> bool` rewrites one row's
+postings, document length and df in place. `supersede` calls it for the
+*replacement* -- the only row whose vocabulary moves -- and sets `_dirty` only
+if the patch declines. `unsupersede` does not touch the index at all: clearing
+`superseded_by` changes no tokens, and visibility is recovered by the chain
+walk in `search`, which reads `_by_id`.
+
+After: `supersede 0.6 ms`, `unsupersede 0.1 ms`, first search after either
+`2.4 / 2.2 ms` -- the peak is gone rather than deferred.
+
+Two details that look like they should not matter and do:
+
+- **`_df` is a document count, not a term frequency.** The obvious implementation
+  ("add the tf difference") reports df = 2 for a term present in one document.
+  Every idf is then wrong while every query still returns a plausible ranking.
+  Decrement by one when a term leaves, increment by one when it arrives, and
+  delete the key at zero.
+- **`_pair_postings` stores one entry per (document, pair), not per occurrence.**
+  So the update is a set difference, `old_pairs - new_pairs` and
+  `new_pairs - old_pairs`, not a count adjustment. The `search`-side proximity
+  bonus counts positions from `_seqs`, separately.
+
+**Why the patch may decline, and why that is not a hole.** `set_document`
+returns False when the id is unknown, or when `phrase_bonus > 0.0` and
+`len(_seqs) != _n`. The second is real: the old token sequence lives only in
+`_seqs`, so the old phrase pairs cannot be retracted without it, and leaving them
+behind would accumulate phantom adjacency across corrections. Declining puts the
+store back on the deferred rebuild, which is correct and merely slow -- the same
+fallback D-049 uses. Left dirty stays dirty on purpose: an index missing rows
+that a single-row patch cannot add back is not repaired by patching one row.
+
+**Two test traps hit here, both of which left green tests over untested code.**
+
+1. *Counting `_reload` during the link loop proves nothing.* `supersede` enters
+   through `_ensure_chain_fresh`, which never reads `_dirty`; a mutation that
+   reinstated `_dirty = True` left `test_a_run_of_supersedes_rebuilds_at_most_once`
+   green, because 50 links cost 0 rebuilds either way. The flag only becomes a
+   rebuild at the next *read*, so the read has to sit inside the counted window.
+2. *A search-based assertion cannot see coverage.* `search` redirects a hit on a
+   superseded memory to its replacement (D-027), so querying the old wording
+   returns the new row whether or not the new row's index entry ever received
+   that wording. Deleting the `set_document` call left that assertion green.
+   D-045 is about coverage -- the replacement being findable by the old words on
+   its own -- so the test now asserts the term is in `_postings` for the
+   replacement's row index, not that a query finds it.
+
+Both were found by mutation, not by review. D-042 recorded the same lesson for
+proximity; it applies to every new assertion.
+
+**Verification.** `set_document` is checked against a full `index_tokens` rebuild
+on the same vocabulary: 4 seeds x 4 configurations, comparing `_df`, `_lens`,
+`_postings`, `_seqs`, `_pair_postings` and the scores of 10 queries
+(`verify_set_document.py`, `RESULT: PASS`; the `phrase=0.3 / proximity=0.0`
+configuration declines by design, since there is no sequence cache). 10 mutations
+against `set_document` all caught (`mut_set_document.py`), including the two that
+survived the first draft of the tests -- df adjusted by tf, and a stale tf on a
+shared term. 2 mutations against the `supersede` wiring all caught
+(`mut_supersede_dirty.py`): reinstating `_dirty = True`, and patching nothing.
+`bench.zh.e2e` unchanged at hit@1 0.9500 / hit@5 1.0000 / hit@10 1.0000 /
+MRR 0.9613; `missing_terms_signal` keep 0.875 / refuse 0.632. Test suite 512
+passed.
+
+**Rejected.**
+
+- *Rebuild on the read and accept it as "once".* It is once per correction, paid
+  on the next question -- exactly the cycle a memory store exists to keep short.
+- *Patch the index by removing the old row and appending a new one.* Appending
+  needs a new row index and would grow `_order`/`_lens` per correction. Rewriting
+  in place keeps the id stable, which is what `_by_id` and the chain depend on.
+- *Retract old phrase pairs by re-tokenising the old text from SQLite.* The store
+  keeps tokens, not the segmentation that produced them; re-running jieba to
+  rebuild a pair set is a correctness guess, and the indices must agree exactly.

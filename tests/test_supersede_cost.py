@@ -71,12 +71,15 @@ def _seed(store: MemoryStore, n: int) -> list[str]:
 
 class TestSupersedeDoesNotRebuild:
     def test_a_run_of_supersedes_rebuilds_at_most_once(self, store: MemoryStore) -> None:
-        """N links in a row must not cost N rebuilds.
+        """N links in a row, then a read, must not cost a rebuild.
 
-        The bound is 1, not 0: the first call may legitimately need a fresh
-        index to answer "is this id already in a chain", and a store that has
-        never been read is dirty by construction. What must not happen is a
-        rebuild *per call*.
+        Counting ``_reload`` during the loop alone proves nothing: the link
+        path goes through ``_ensure_chain_fresh``, which never looks at
+        ``_dirty``, so 50 links cost 0 rebuilds whether or not ``supersede``
+        marks the index dirty. Verified by mutation -- setting ``_dirty = True``
+        instead of patching a row left this test green. The read is what turns
+        the flag into a rebuild, so the read has to be inside the counted
+        window.
         """
         ids = _seed(store, 200)
         store._ensure_fresh()  # settle the index so the loop starts clean
@@ -85,13 +88,14 @@ class TestSupersedeDoesNotRebuild:
         try:
             for i in range(50):
                 store.supersede(ids[i], ids[i + 1])
+            store.search("deploy target")
             rebuilds = read()
         finally:
             uninstall()
 
-        assert rebuilds <= 1, (
-            f"50 supersedes caused {rebuilds} full index rebuilds; "
-            "cost is tracking corpus size again"
+        assert rebuilds == 0, (
+            f"50 supersedes plus one read caused {rebuilds} full index rebuilds; "
+            "the chain path is dirtying the index again"
         )
 
     def test_correctness_survives_without_the_rebuild(self, store: MemoryStore) -> None:
@@ -199,21 +203,42 @@ class TestChainFreshnessAcrossConnections:
         with pytest.raises(ValueError, match="cycle"):
             store.supersede(b, a)
 
-    def test_a_search_after_supersede_still_reads_the_deferred_rebuild(
+    def test_the_inherited_terms_reach_the_index_without_a_rebuild(
         self, store: MemoryStore
     ) -> None:
-        """The chain path defers the index; the next search must not.
+        """The replacement's own index entry must carry the inherited terms.
 
-        ``supersede`` merges the old row's tokens into the replacement's
-        ``tokens`` column but deliberately does not rebuild BM25. If the
-        deferred rebuild were lost rather than merely postponed, the inherited
-        vocabulary would never reach the index and D-045's fix would be
-        invisible outside this process.
+        A search is not enough to prove it. ``search`` redirects a hit on a
+        superseded memory to its replacement (D-027), so a query for the old
+        wording returns the new row *whether or not* the index was ever told
+        the new row acquired that wording. Verified by mutation: removing the
+        ``set_document`` call left a search-based assertion green.
+
+        What D-045 is actually about is coverage: the replacement's own index
+        entry has to contain the old vocabulary, so the new row is findable by
+        the old words even when nothing points at it. That is checked here on
+        the index itself.
         """
         old = store.add("the main store is MySQL", session_id="old")
         new = store.add("we moved the data elsewhere", session_id="new")
         store.supersede(old, new)
+        store._ensure_fresh()
 
-        result = store.search("main store")
-        assert result.evidence, "inherited terms never reached the index"
-        assert result.evidence[0].session_id == "new"
+        # The store may decline the in-place patch only when the index has no
+        # per-document sequences; here it must not have declined.
+        assert not store._dirty, "the chain path dirtied the index instead of patching it"
+        idx = store._index._order[new]
+        inherited = store._db.execute(
+            "SELECT tokens FROM memories WHERE id = ?", (new,)
+        ).fetchone()[0]
+        assert "main" in inherited.split(), "the tokens column never got the merge"
+        posted_terms = {
+            term
+            for term, postings in store._index._postings.items()
+            if idx in [d for d, _ in postings]
+        }
+        assert "main" in posted_terms, (
+            "the replacement's index entry lacks the inherited term 'main'; "
+            "a search would only find it by redirection, not by coverage"
+        )
+        assert "mysql" in posted_terms, "coverage is partial: 'mysql' did not carry over"

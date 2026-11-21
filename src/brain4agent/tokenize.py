@@ -846,6 +846,101 @@ class BM25:
         self._stats_stale = True
         return True
 
+    def set_document(self, doc_id: str, tokens: list[str]) -> bool:
+        """Replace one indexed document's terms in place.
+
+        Returns False when the id is not in the index. ``supersede`` rewrites a
+        replacement row's token column when it inherits the replaced memory's
+        words (D-027); carrying that into the index used to mean a full rebuild,
+        which cost 368.8 ms on the next query (D-050). Only the terms that
+        differ between the two versions are touched here.
+
+        ``_df`` counts *documents containing a term*, not term occurrences, so it
+        moves by one per term present in exactly one of the two versions -- not
+        by the difference in tf. Getting that wrong leaves idf describing a
+        corpus that never existed, which no `add_document` path can reveal.
+
+        The postings list for a term records (position, tf). Order inside it is
+        not load-bearing: ``search`` folds it into a candidate set, and ties are
+        broken by ``_order``, not by posting position. An append here therefore
+        does not re-sort it.
+        """
+        idx = self._order.get(doc_id)
+        if idx is None:
+            return False
+        # The old token sequence is needed to retract its phrase entries, and
+        # only ``_seqs`` holds it. An index built with the phrase bonus on but
+        # the sequence cache off cannot be repaired in place, so the caller is
+        # told to rebuild rather than left with a phrase posting that points at
+        # this row without describing it.
+        if self.phrase_bonus > 0.0 and len(self._seqs) != self._n:
+            return False
+
+        seq = [self.normalize(t) for t in tokens]
+        counts = Counter(seq)
+        old = self._docs[idx]
+
+        for term in old:
+            if term in counts:
+                continue
+            self._df[term] -= 1
+            if not self._df[term]:
+                del self._df[term]
+            posting = self._postings.get(term)
+            if posting is None:
+                continue
+            for pos, (doc, _) in enumerate(posting):
+                if doc == idx:
+                    posting.pop(pos)
+                    break
+            if not posting:
+                del self._postings[term]
+
+        for term, tf in counts.items():
+            if term in old:
+                posting = self._postings[term]
+                for pos, (doc, _) in enumerate(posting):
+                    if doc == idx:
+                        posting[pos] = (idx, tf)
+                        break
+            else:
+                self._df[term] += 1
+                self._postings.setdefault(term, []).append((idx, tf))
+
+        if self.phrase_bonus > 0.0:
+            before = self._seqs[idx]
+            old_pairs = {
+                f"{a} {b}"
+                for a, b in zip(before, before[1:], strict=False)
+                if _phrasable(a) and _phrasable(b)
+            }
+            new_pairs = {
+                f"{a} {b}"
+                for a, b in zip(seq, seq[1:], strict=False)
+                if _phrasable(a) and _phrasable(b)
+            }
+            for pair in old_pairs - new_pairs:
+                docs = self._pair_postings.get(pair)
+                if docs is None:
+                    continue
+                if idx in docs:
+                    docs.remove(idx)
+                if not docs:
+                    del self._pair_postings[pair]
+            for pair in new_pairs - old_pairs:
+                self._pair_postings.setdefault(pair, []).append(idx)
+
+        if self.proximity_bonus > 0.0 and len(self._seqs) == self._n:
+            self._seqs[idx] = seq
+        self._docs[idx] = counts
+        self._lens[idx] = sum(counts.values())
+        # ``_idf`` and ``_avgdl`` both moved: df changed for some terms and the
+        # document grew or shrank. Neither can be patched term by term, and both
+        # are cheap to recompute once (11.3 ms on 25,715 terms) -- so defer them
+        # to the next query exactly as ``add_document`` does.
+        self._stats_stale = True
+        return True
+
     def _touch_stats(self) -> None:
         """Rebuild the corpus-wide scoring tables if an append invalidated them.
 

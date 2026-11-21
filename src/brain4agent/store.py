@@ -1505,14 +1505,19 @@ class MemoryStore:
             "SELECT tokens, tags FROM memories WHERE id = ?", (old_id,)
         ).fetchone()
         inherited = (row[0] if row else "").split()
+        # Kept so the index can be told what the replacement's terms became.
+        merged_terms: list[str] | None = None
         if inherited:
             cur = self._db.execute("SELECT tokens FROM memories WHERE id = ?", (new_id,)).fetchone()
             existing = (cur[0] if cur else "").split()
             # dict.fromkeys keeps first-seen order and drops duplicates, so the
             # inherited terms do not multiply the row's length on repeated links.
-            merged = " ".join(dict.fromkeys([*existing, *inherited]))
+            merged_terms = list(dict.fromkeys([*existing, *inherited]))
             with self._db:
-                self._db.execute("UPDATE memories SET tokens = ? WHERE id = ?", (merged, new_id))
+                self._db.execute(
+                    "UPDATE memories SET tokens = ? WHERE id = ?",
+                    (" ".join(merged_terms), new_id),
+                )
 
         # The replacement also inherits the old memory's tags, for the same reason
         # it inherits the terms (D-045). A scope label is how a caller says which
@@ -1546,7 +1551,19 @@ class MemoryStore:
             cur = self._db.execute("SELECT tags FROM memories WHERE id = ?", (new_id,)).fetchone()
             if cur is not None:
                 self._patch(dc_replace(new_mem, tags=tuple(cur[0].split()) if cur[0] else ()))
-        self._dirty = True
+        # Only the *replacement's* terms moved, and only when it inherited any.
+        # Deferring the whole rebuild for that was charging a 368.8 ms index
+        # build on the next query to change one row's vocabulary (D-050);
+        # ``set_document`` rewrites that row's postings and df in place. It
+        # declines when the index cannot be patched (no per-document sequences,
+        # unknown id), and an already-dirty index is left dirty on purpose: it
+        # is missing rows that no single-row patch can add back.
+        if (
+            merged_terms is not None
+            and not self._dirty
+            and not self._index.set_document(new_id, merged_terms)
+        ):
+            self._dirty = True
         return True
 
     def unsupersede(self, old_id: str) -> bool:
@@ -1581,7 +1598,10 @@ class MemoryStore:
         # the database has already restored. The window reopens with it, or
         # ``as_of`` would still see the old fact as closed.
         self._patch(dc_replace(mem, superseded_by=None, valid_to=None))
-        self._dirty = True
+        # Nothing here touches a memory's terms, so the index is already correct
+        # and the past “rebuild on next query” was pure waste -- 375.9 ms of it,
+        # measured on 2930 rows (D-050). Visibility is restored by the chain
+        # walk in ``search``, which reads ``_by_id``; that map is patched above.
         return True
 
     def search_judged(

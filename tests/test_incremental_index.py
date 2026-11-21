@@ -34,6 +34,7 @@ remains, and fails on a slow one while the code is correct.
 from __future__ import annotations
 
 import tempfile
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
@@ -274,3 +275,211 @@ class TestBM25AddDocument:
         assert index.add_document("a", ["gamma", "delta"]) is False
         assert len(index) == 1
         assert index._docs[0] == {"alpha": 1, "beta": 1}
+
+
+class TestBM25SetDocument:
+    """Replacing a document's terms must land where a rebuild would.
+
+    ``supersede`` rewrites the replacement row's token column so it inherits
+    the replaced memory's words (D-027), and the index used to answer that
+    with a full rebuild -- 368.8 ms on the next query (D-050). ``set_document``
+    touches only the terms that differ, which is cheap and easy to get subtly
+    wrong: the failure mode is an idf that describes a corpus which never
+    existed, and no query on the touched terms reveals it.
+    """
+
+    @staticmethod
+    def _reference(items: list[tuple[str, list[str]]], **kwargs: float) -> BM25:
+        """A fresh index over the same rows, as ``index_tokens`` would build it."""
+        ref = BM25(**kwargs)  # type: ignore[arg-type]
+        ref.index_tokens(list(items))
+        return ref
+
+    @staticmethod
+    def _scores(index: BM25, query: str, k: int = 10) -> list[tuple[str, float]]:
+        """Scores rounded to nine places, so float last-bit drift is not a failure."""
+        return [(i, round(s, 9)) for i, s in index.search(query, top_k=k)]
+
+    def test_a_replaced_document_scores_like_a_rebuilt_one(self) -> None:
+        """The whole point: in-place replacement must equal a full rebuild.
+
+        The replacement changes length, drops a term the corpus still has in
+        other rows, and introduces a term no row had. All three move ``_df``
+        differently, so a df bookkeeping error shows up as a different score.
+        """
+        docs = [
+            ("a", ["the", "deploy", "target", "is", "staging"]),
+            ("b", ["the", "cache", "layer", "is", "redis"]),
+            ("c", ["the", "deploy", "target", "is", "production"]),
+        ]
+        index = BM25()
+        index.index_tokens(list(docs))
+        replacement = ["the", "rollback", "plan", "mentions", "staging", "and", "redis"]
+        assert index.set_document("b", replacement) is True
+
+        ref = self._reference([docs[0], ("b", replacement), docs[2]])
+        for q in ("deploy target", "redis staging", "rollback plan", "cache layer"):
+            assert self._scores(index, q) == self._scores(ref, q), q
+
+    def test_df_counts_documents_not_occurrences(self) -> None:
+        """``_df`` moves by one per term present in exactly one version.
+
+        Adjusted by tf difference it would say a term appears in more
+        documents than exist, and every idf would be wrong while every query
+        still returned a plausible ranking. Two cases are needed: a term whose
+        tf goes to zero (only the retired branch runs) and a term whose tf
+        merely shrinks (the term stays, so df must not move at all).
+        """
+        # A term only the old version carried, with tf > 1, so a tf-shaped
+        # decrement would show up as df = -1 or df = 2 instead of df = 1.
+        index = BM25()
+        index.index_tokens(
+            [
+                ("a", ["redis", "redis", "redis", "cache"]),
+                ("b", ["redis", "cache"]),
+            ]
+        )
+        assert index._df["redis"] == 2
+        assert index.set_document("a", ["cache"] + ["filler"] * 3) is True
+        assert index._df["redis"] == 1
+
+        # Same term in both versions with a different tf: df is unchanged.
+        index.set_document("a", ["redis", "redis", "redis", "cache"])
+        assert index._df["redis"] == 2
+        assert index._df["cache"] == 2
+
+        ref = self._reference(
+            [("a", ["redis", "redis", "redis", "cache"]), ("b", ["redis", "cache"])]
+        )
+        assert index._df == ref._df
+
+    def test_posting_lists_agree_with_a_rebuild(self) -> None:
+        """df keys, df values and posting lists must match a rebuild exactly."""
+        docs = [
+            ("a", ["kafka", "consumer", "alert"]),
+            ("b", ["kafka", "consumer", "offset", "reset", "lag"]),
+            ("c", ["postgres", "migration", "rollback"]),
+        ]
+        index = BM25()
+        index.index_tokens(list(docs))
+        replacement = ["kafka", "consumer", "offsets", "lag", "lag", "lag", "alert", "again"]
+        assert index.set_document("b", replacement) is True
+
+        ref = self._reference([docs[0], ("b", replacement), docs[2]])
+        assert index._df == ref._df, (index._df, ref._df)
+        assert set(index._postings) == set(ref._postings)
+        for term in ref._postings:
+            assert sorted(index._postings[term]) == sorted(ref._postings[term]), term
+        # A term both versions carry must have its tf rewritten, not left stale:
+        # "lag" goes from absent to tf=3 in this row.
+        assert (index._order["b"], 3) in index._postings["lag"]
+
+    def test_retiring_a_term_removes_it_from_the_vocabulary(self) -> None:
+        """A term only one row carried must leave ``_df`` and ``_postings``.
+
+        Leaving a df of zero behind keeps the term in ``_idf`` with a finite
+        score and in the fuzzy vocabulary as a candidate for misspellings.
+        """
+        index = BM25()
+        index.index([("a", "pottery class on tuesday"), ("b", "deploy target staging")])
+        assert index.set_document("a", ["deploy", "target", "staging"]) is True
+        # ``_df`` and ``_postings`` are patched in place, so they are correct
+        # immediately; ``_idf`` is deferred to the next query by design.
+        assert "pottery" not in index._df
+        assert "pottery" not in index._postings
+        assert index._stats_stale is True
+        index.search("deploy target")
+        assert "pottery" not in index._idf
+
+    def test_an_unknown_id_is_refused_without_touching_the_index(self) -> None:
+        """A miss must be a no-op, not a silent append.
+
+        ``_order`` is the only source of position, so a miss has nowhere to
+        write; returning False is the contract ``add_document`` also uses.
+        """
+        index = BM25()
+        index.index([("a", "alpha beta")])
+        before = (len(index), dict(index._df), Counter(index._lens))
+        assert index.set_document("nope", ["gamma"]) is False
+        assert (len(index), dict(index._df), Counter(index._lens)) == before
+
+    def test_the_stats_flag_defers_table_recomputation(self) -> None:
+        """One replacement must not recompute the corpus-wide tables inline.
+
+        ``_idf`` depends on ``_n`` and every df, so it is recomputed whole on
+        the next query rather than per replacement -- the same contract
+        ``add_document`` honours.
+        """
+        index = BM25()
+        index.index_tokens([(f"s{i}", ["deploy", "target", f"n{i}"]) for i in range(20)])
+        assert index._stats_stale is False
+        assert index.set_document("s3", ["kafka", "consumer"]) is True
+        assert index._stats_stale is True
+        index.search("kafka consumer")
+        assert index._stats_stale is False
+
+    def test_proximity_uses_the_replaced_sequence(self) -> None:
+        """The sequence cache must carry the new terms, or proximity silently dies.
+
+        ``search`` falls back to plain BM25 when ``len(_seqs) != _n``, so a
+        stale sequence list does not raise -- it just drops a signal. The
+        concentration difference here is what proximity measures.
+        """
+        docs = [
+            ("scattered", "alpha " + " ".join(["filler"] * 30) + " beta gamma delta epsilon"),
+            ("concentrated", "alpha beta gamma delta epsilon"),
+        ]
+        index = BM25(proximity_bonus=3.0, proximity_min_terms=5)
+        index.index(docs)
+        assert len(index._seqs) == len(index) == 2
+        assert index.set_document("scattered", ["alpha", "beta", "gamma", "delta", "epsilon"])
+        assert index._seqs[index._order["scattered"]] == [
+            "alpha",
+            "beta",
+            "gamma",
+            "delta",
+            "epsilon",
+        ]
+        assert len(index._seqs) == len(index)
+
+    def test_phrase_pairs_are_replaced_not_accumulated(self) -> None:
+        """Phrase postings for the row must describe only its current terms.
+
+        A pair left behind by the retired terms keeps pointing at this row, so
+        a query for the old phrasing still finds it.
+        """
+        index = BM25(phrase_bonus=1.0, proximity_bonus=1.0, proximity_min_terms=2)
+        index.index([("a", "deploy target staging"), ("b", "redis cache layer")])
+        assert index.set_document("b", ["deploy", "target", "staging"]) is True
+
+        ref = self._reference(
+            [("a", ["deploy", "target", "staging"]), ("b", ["deploy", "target", "staging"])],
+            phrase_bonus=1.0,
+            proximity_bonus=1.0,
+            proximity_min_terms=2,
+        )
+        assert set(index._pair_postings) == set(ref._pair_postings)
+        for pair in ref._pair_postings:
+            assert sorted(index._pair_postings[pair]) == sorted(ref._pair_postings[pair]), pair
+        for q in ("deploy target", "redis cache", "target staging"):
+            assert self._scores(index, q) == self._scores(ref, q), q
+
+    def test_phrase_without_a_sequence_cache_is_refused(self) -> None:
+        """With phrase on and proximity off there is nothing to unpick.
+
+        The old bigrams are only recoverable from ``_seqs``, which is built for
+        the proximity path alone. Refusing keeps the caller on the rebuild path
+        instead of leaving a phrase posting that points at this row without
+        describing it -- and the refusal must come before any mutation.
+        """
+        index = BM25(phrase_bonus=1.0)
+        index.index([("a", "deploy target staging"), ("b", "redis cache layer")])
+        assert index._seqs == []
+        before = (len(index), dict(index._df), list(index._lens), dict(index._pair_postings))
+        assert index.set_document("a", ["kafka", "consumer"]) is False
+        assert (
+            len(index),
+            dict(index._df),
+            list(index._lens),
+            dict(index._pair_postings),
+        ) == before
