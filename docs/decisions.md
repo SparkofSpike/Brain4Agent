@@ -2987,3 +2987,112 @@ Every number below is reproduced by `tests/test_supersede_scope.py` and
   redirected hit, and is `""` otherwise.
 - `unsupersede` restores the old memory as current, returns False on a second
   call rather than raising, and leaves the rest of a chain intact.
+﻿
+## D-046 Linking a correction costs one row, not one rebuild
+
+**Context.** `supersede()` opened with `self._ensure_fresh()` and closed with
+`self._dirty = True`. In a loop that means every link rebuilt the whole index on
+entry: 50 links, 49 rebuilds, counted. `add()` has never done this -- it appends
+the new row to the in-memory index directly and defers the rebuild -- so a bulk
+import was linear while a bulk correction was quadratic in the corpus size.
+
+Measured on an idle machine, median of 5 runs, 200 / 1000 / 3000 memories:
+
+```
+            n=200     n=1000    n=3000
+add         0.43ms     0.38ms    0.42ms     (constant)
+supersede   5.81ms    28.49ms   91.22ms     (linear in corpus)
+
+99 links on a 2000-row store, before: 8.90s   (0.15s after)
+```
+
+`unsupersede()` had the identical opening line and the identical cost.
+
+This was not introduced by the MCP correction tool; it predates it, in
+`d212ff4`. What it means is that the feature D-044 added -- an agent recording a
+correction -- got slower the more the agent had remembered, which is exactly
+backwards. An agent with a small corpus notices nothing; an agent worth using
+this feature on pays the most.
+
+**Decision.** The two link methods no longer rebuild the search index. They
+read what they need from SQLite (`tokens`, `tags`) and walk the chain through
+`_by_id`, and neither of those needs BM25. A new `_ensure_chain_fresh()` keeps
+the one check that is genuinely required -- `PRAGMA data_version`, which moves
+when *another* connection commits -- and skips the rebuild that a local write
+never justifies.
+
+Because the index update is now deferred rather than performed, the in-memory
+rows must carry what the write just committed: `supersede` patches
+`_by_id[old_id].superseded_by` and refreshes `_by_id[new_id].tags` (the
+replacement's tags changed when it inherited the old row's), and
+`unsupersede` clears `_by_id[old_id].superseded_by`. Without those patches the
+*next* call runs before any search has rebuilt the index, and the cycle guard
+walks a chain the database already advanced or already undid.
+
+`_dirty = True` stays. The next read still rebuilds -- the inherited terms D-027
+and D-045 merge into the replacement's `tokens` column have to reach BM25
+eventually. What changed is that the rebuild happens once, on the next search,
+instead of once per link.
+
+**Rejected.** A full-rebuild-per-link was the status quo, not an alternative to
+beat.
+
+- *Add an incremental `index_tokens` to BM25.* The obvious "proper" fix, and the
+  larger one. It is not needed to remove the quadratic term: the link methods
+  never query the index, so skipping the rebuild entirely is enough. Building an
+  incremental index would add a second code path that has to agree with
+  `index_tokens` on duplicates, deletion and fold rules, for no measured gain
+  on this path.
+- *Rebuild lazily inside `_ensure_chain_fresh` when the chain looks stale.*
+  Cannot distinguish "stale because this process wrote" from "stale because
+  another process wrote"; the `data_version` check already makes that
+  distinction exactly.
+- *Drop `_dirty` and never rebuild after a link.* Would strand the inherited
+  vocabulary outside the index: the correction would resolve correctly inside
+  this process (the row is patched) and not be found by a fresh process reading
+  the database, until some unrelated write triggered a rebuild. The tokens are
+  in the column precisely so any reader sees them; deferring is safe, dropping
+  is not.
+- *Keep `_ensure_fresh` and make the rebuild cheap.* The rebuild is linear in
+  the corpus by design (it re-segments the corpus for the score). Making it
+  cheap for a corpus that is not changing is a different problem, and copying it
+  into the link path would still pay O(n) per link.
+
+**Measured.** After the fix, same machine, median of 5:
+
+```
+            n=200     n=1000    n=3000
+supersede   0.20ms     0.23ms    0.25ms
+unsupersede 0.11ms     0.12ms    0.16ms
+
+99 links on a 2000-row store: 0.015s   (was 8.90s, 593x)
+```
+
+Retrieval is unchanged, verified: 448 tests pass, ruff check and format clean,
+Chinese benchmark identical to the digit (hit@1 0.9500, hit@5 1.0000,
+hit@10 1.0000, MRR 0.9613, abstention 12/19). This is a write-path change; no
+read-path number may move, and none did.
+
+`tests/test_supersede_cost.py` pins both properties, and each test was observed
+failing before the fix. Two of them exist because a mutation test showed the
+first draft was green against a broken implementation:
+
+- *The charge itself.* 50 links must cause at most one rebuild. Counted through
+  a patch on `_reload`, not asserted as a wall-clock bound: a millisecond
+  threshold passes on a fast machine while O(n^2) remains, and fails on a slow
+  one while the code is right. Bound is 1, not 0 -- a store that has never been
+  read is legitimately dirty.
+- *The unlink reaches the very next link.* `unsupersede(A)` then
+  `supersede(B, A)` must be accepted: legal in the database, refused if the
+  in-memory row still points A at B. This test was added after mutation testing
+  showed that dropping the `_by_id` patch in `unsupersede` left the suite
+  green -- the deferred rebuild covered for it everywhere except here.
+- *Another connection's commit is still noticed.* A second `MemoryStore` on the
+  same file links two rows; this process must refuse the cycle when asked to
+  close it. Guards the one thing the deferral could have broken.
+- *A search after a link still sees the inherited terms.* The rebuild is
+  deferred, not dropped; D-045's tag merge must still be visible.
+
+Mutation-checked: restoring `_ensure_fresh()` in `supersede`, dropping either
+in-memory patch, and removing the `data_version` check each turn at least one
+test red. Recorded because a test that cannot fail is not evidence.

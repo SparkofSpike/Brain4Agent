@@ -417,6 +417,26 @@ class MemoryStore:
         if version != self._data_version:
             self._reload()
 
+    def _ensure_chain_fresh(self) -> None:
+        """Refresh ``_by_id`` for chain walking, without rebuilding the index.
+
+        ``supersede`` and ``unsupersede`` read ``_by_id`` to reject cycles and
+        to find the row they are linking, but they never consult the BM25
+        index. Calling ``_ensure_fresh`` there made every link pay a full
+        rebuild on entry -- 49 rebuilds for 50 links, measured -- and the cost
+        of that rebuild grows with the corpus, so a run of corrections was
+        quadratic in a number it does not use.
+
+        Every local write updates ``_by_id`` in place (``add`` appends, the two
+        link methods patch the row they touched), so the only staleness this
+        process cannot track itself comes from *another* connection committing.
+        ``PRAGMA data_version`` moves exactly then, which is the one signal
+        worth a rebuild.
+        """
+        version = self._db.execute("PRAGMA data_version").fetchone()[0]
+        if version != self._data_version:
+            self._reload()
+
     # -- write -------------------------------------------------------------
 
     @staticmethod
@@ -1207,7 +1227,7 @@ class MemoryStore:
         from "never existed". The pair is checked so a typo cannot orphan a
         memory by pointing at nothing.
         """
-        self._ensure_fresh()
+        self._ensure_chain_fresh()
         if old_id not in self._by_id or new_id not in self._by_id:
             return False
         if old_id == new_id:
@@ -1253,6 +1273,23 @@ class MemoryStore:
 
         with self._db:
             self._db.execute("UPDATE memories SET superseded_by = ? WHERE id = ?", (new_id, old_id))
+        # The index is deferred (see _ensure_chain_fresh), so the in-memory rows
+        # have to carry what the database just wrote. Without this the next call's
+        # cycle check walks a chain that has already advanced, and a search keeps
+        # returning the superseded row.
+        old_mem = self._by_id.get(old_id)
+        if old_mem is not None:
+            self._by_id[old_id] = dc_replace(old_mem, superseded_by=new_id)
+        # The replacement's own columns changed too: it inherited the old row's
+        # terms and tags above. Patch its tags here so the row a search returns
+        # is not the one row left stale.
+        new_mem = self._by_id.get(new_id)
+        if new_mem is not None:
+            cur = self._db.execute("SELECT tags FROM memories WHERE id = ?", (new_id,)).fetchone()
+            if cur is not None:
+                self._by_id[new_id] = dc_replace(
+                    new_mem, tags=tuple(cur[0].split()) if cur[0] else ()
+                )
         self._dirty = True
         return True
 
@@ -1274,12 +1311,16 @@ class MemoryStore:
         search reads to resolve a hit, so clearing it makes the old memory current
         again and the inherited vocabulary becomes harmless surplus.
         """
-        self._ensure_fresh()
+        self._ensure_chain_fresh()
         mem = self._by_id.get(old_id)
         if mem is None or not mem.superseded_by:
             return False
         with self._db:
             self._db.execute("UPDATE memories SET superseded_by = NULL WHERE id = ?", (old_id,))
+        # Same reason as supersede: the deferred rebuild means _by_id must
+        # reflect the unlink, or a subsequent search keeps withholding a memory
+        # the database has already restored.
+        self._by_id[old_id] = dc_replace(mem, superseded_by=None)
         self._dirty = True
         return True
 
