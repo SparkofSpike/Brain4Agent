@@ -2909,3 +2909,81 @@ target chain once. 100 nodes measure as instant, and the store's 2,910 rows
 are single-turn sessions, so this does not bite today. It is written down
 here so nobody assumes the check is O(1) when a future caller builds long
 chains.
+
+---
+
+## D-045 A correction keeps the scope it was filed under
+
+**Context.** D-027 fixed the word-shaped version of this problem: a hit on a
+superseded memory resolves to its replacement instead of disappearing, because
+the replacement genuinely lacks the old wording. Tag filtering is the same
+failure one layer over. A memory filed under `scope:infra` and corrected into a
+memory filed under `scope:frontend` became invisible from `scope:infra`, and
+that is the scope the caller who filed it is still querying:
+
+```
+old: deploy target is 192.0.2.10   tags: scope:infra
+new: deploy moved to 198.51.100.7  tags: scope:frontend
+
+search("deploy", tags=["scope:infra"])  before -> [new]   after the link -> []
+```
+
+The row carrying the scope label is not the row the result resolves to, and
+`_visible()` judges the resolved row. Nothing raised; the answer was just gone.
+
+It also left the caller unable to read their own result. `Evidence` said which
+memory the retrieval was credited to, but not which memory the *score* came
+from, so a row showing `score 7.49` beside `coverage 0.00` had no explanation
+anywhere in the payload.
+
+**Decision.** `supersede()` now copies the old memory's tags into the
+replacement, exactly as it already copies its index terms, deduplicated the same
+way (`dict.fromkeys`). A chain therefore carries every scope that any link in it
+was filed under, which is what "the correction still answers where the original
+did" means in practice.
+
+`Evidence.score_source` names the memory whose text produced the score, and is
+empty when nothing was redirected -- an ordinary hit needs no second pointer to
+itself. `_evidence_row` forwards it, so MCP clients see it.
+
+`unsupersede(old_id)` clears the link and makes the old memory current again.
+It restores retrieval, not the inherited vocabulary: the merge is one-way
+because the pre-link values of the replacement's `tokens` and `tags` were never
+recorded, and subtracting them would be guessing at which of them the
+replacement owned beforehand. That limit is written down rather than hidden,
+and a test pins it.
+
+**Rejected.** Inheriting tags was the alternative, not the obvious move.
+
+- *Add the old tags to *every* search's filter instead.* Would have made a
+  scope-filtered query match memories that were never filed under it, which is
+  the opposite error and worse: a scope exists to exclude. The tag-inheritance
+  version leaves `scope:billing` returning nothing, verified.
+- *Make `_visible` check the union of old and new tags without writing them.*
+  Same result for this query, but the resolved `Memory` still reports only its
+  own tags, so a caller who then filters locally on the returned row's tags
+  excludes the result they just retrieved. Writing them into the row keeps
+  `search()` and the row it hands back agreeing.
+- *Undo by subtracting the inherited tags on `unsupersede`.* The old values were
+  never stored, so this cannot be done correctly. Rejected as unsound rather
+  than unimplemented.
+
+**Measured.** 439 tests pass; ruff check and format clean. Chinese benchmark
+unchanged: hit@1 0.9500, hit@5 1.0000, hit@10 1.0000, MRR 0.9613, abstention
+12/19 -- tag inheritance is a write-time column merge, so no retrieval number
+may move, and none did.
+
+Every number below is reproduced by `tests/test_supersede_scope.py` and
+`tests/test_unsupersede.py`, each written and observed failing before the fix:
+
+- Cross scope: `scope:infra` query after the link returns the correction
+  (before: empty). A `scope:billing` query still returns nothing, so the filter
+  did not widen.
+- Idempotence of the tag merge: linking the same pair four times leaves the
+  replacement at `('scope:c', 'scope:a', 'scope:b')`, unchanged.
+- Chain convergence: A->B->C leaves C holding all three scopes, and a query
+  under A's scope still reaches C.
+- `score_source` names the old row while `memory_id` names the new one on a
+  redirected hit, and is `""` otherwise.
+- `unsupersede` restores the old memory as current, returns False on a second
+  call rather than raising, and leaves the rest of a chain intact.

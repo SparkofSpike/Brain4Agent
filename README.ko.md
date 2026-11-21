@@ -117,22 +117,25 @@ imported 4 turns across 2 sessions
 }}}
 ```
 
-도구는 여섯 개:
+도구는 일곱 개:
 
 | 도구 | 용도 |
 |---|---|
 | `b4a_remember` | 턴 하나 저장, 세션 id 반환 |
 | `b4a_supersede` | 오래된 기억을 이미 저장된 정정으로 교체한다. 기록은 남는다 |
+| `b4a_unsupersede` | 그 링크를 취소하고 오래된 기억을 다시 현재로 만든다 |
 | `b4a_recall` | 검색. `corpus_missing`과 세션별 `missing_terms` 반환 |
 | `b4a_ask` | 검색과 답변을 한 번에. 모델이 필요하며 없으면 그렇다고 말한다 |
 | `b4a_session` | 세션 전체를 순서대로 읽기 |
 | `b4a_stats` | 개수 |
 
 사실을 정정하려면 먼저 `b4a_remember`로 대체할 내용을 저장하고,
-`old_id`와 `new_id`를 붙여 `b4a_supersede`를 호춣한다. 기억 ID는
+`old_id`와 `new_id`를 붙여 `b4a_supersede`를 호출한다. 기억 ID는
 `b4a_remember`가 반환하며, 검색 결과에서는 `memory_id`, 세션 턴에서는 `id`라는
 이름으로 나온다. 예전 표현으로 검색해도 검색은 대체된 기억을 가리킨다.
 `b4a_session`은 두 턴을 모두 보존하고 오래된 쪽에 `superseded_by`를 표시한다.
+대체 기억은 오래된 기억의 태그도 물려받으므로 예전 scope로 필터해도 정정에
+도달한다. 잘못 고쳤다면 `b4a_unsupersede`로 되돌릴 수 있다.
 
 같은 라이브러리는 에이전트 [skill](integrations/)로도 배포된다.
 

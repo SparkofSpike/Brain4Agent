@@ -11,6 +11,13 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `b4a_supersede` exposes explicit memory corrections through MCP. Remember,
   recall and session responses expose memory IDs; session history records the
   replacement link. Supersession rejects cycles before changing either memory.
+- `b4a_unsupersede` takes a replacement link back, making the old memory current
+  again. It restores retrieval; the vocabulary the replacement inherited is a
+  one-way merge and stays.
+- A replacement inherits the old memory's tags, so a scope-filtered query still
+  reaches the correction instead of losing it (D-045).
+- Recall rows carry `score_source`: the memory the score was computed against,
+  when it differs from the row the result resolved to. Empty on an ordinary hit.
 - `bench/storage/probe.py` measures what the storage layer costs and where it
   stops being free: resident memory per index token, query latency by query
   shape, and the full index rebuild that follows a local write. The last one was

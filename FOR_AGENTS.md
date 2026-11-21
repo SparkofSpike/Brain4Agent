@@ -84,7 +84,7 @@ Add this to the client's MCP configuration and restart it:
 database per project, and use the same path for the whole task — a memory
 written to one file is invisible from another.
 
-Six tools:
+Seven tools:
 
 - **`b4a_remember`** — store one turn; returns a session id. Pass `session_id`
   to append to an existing conversation. Store raw text by default:
@@ -102,6 +102,11 @@ Six tools:
   IDs, recall names the matched `memory_id`, and session turns carry `id` and
   `superseded_by`. Use memory IDs, not session IDs. History stays readable;
   recall follows the replacement. Only mark a replacement the caller identifies.
+  The replacement inherits the old memory's tags, so a correction stays reachable
+  from the scope the original was filed under.
+- **`b4a_unsupersede`** — undo that link, given `old_id`. Use when the correction
+  was wrong or premature. Restores what recall returns; it does not retract the
+  vocabulary the replacement inherited, which is a one-way merge.
 - **`b4a_stats`** — turn/session/term counts. Cheap way to check the file is the
   one you think it is.
 
