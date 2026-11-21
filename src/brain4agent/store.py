@@ -1339,7 +1339,16 @@ class MemoryStore:
                 "UPDATE memories SET refs = ? WHERE id = ?",
                 (" ".join(current + fresh), from_id),
             )
-        self._dirty = True
+        # ``refs`` is not indexed, so the ranking is already right and this link
+        # owes the search index nothing. It used to set ``_dirty = True`` anyway,
+        # and ``link`` opens with ``_ensure_fresh`` -- so a run of links rebuilt
+        # the whole index once per call (19/49/119 rebuilds for 19/49/119 links
+        # on 20/50/120 memories). That was a pure cost bug: every read path
+        # refreshes, so ``expand_refs`` was never stale, only slow.
+        # Patching ``_by_id`` keeps it correct without the rebuild. It must go
+        # through ``_patch``, not an assignment to ``_by_id``: ``_by_session``
+        # holds the same object (D-048).
+        self._patch(dc_replace(self._by_id[from_id], refs=tuple(current + fresh)))
         return len(fresh)
 
     def _current(self, memory_id: str, *, stop_at: str | None = None) -> str | None:

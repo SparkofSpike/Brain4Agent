@@ -3494,3 +3494,74 @@ passed.
 - *Retract old phrase pairs by re-tokenising the old text from SQLite.* The store
   keeps tokens, not the segmentation that produced them; re-running jieba to
   rebuild a pair set is a correctness guess, and the indices must agree exactly.
+
+## D-051 A link is not a rebuild, and the comment that said it was had to go
+
+**Context.** `link()` -- the one that adds neighbour ids to a memory's `refs`
+column -- closed with `self._dirty = True`. Its opening line is
+`self._ensure_fresh()`, so in a run of links each call turned the previous
+call's flag into a whole-corpus rebuild on entry:
+
+```
+20 links -> 19 rebuilds
+50 links -> 49 rebuilds
+120 links -> 119 rebuilds
+```
+
+Cost in the corpus size, quadratic over a run -- the same shape D-046 removed
+from `supersede` and D-050 removed from the replacement's terms.
+
+**Decision.** Drop the flag; patch `_by_id` instead. `refs` is not a ranking
+signal -- `_with_refs` decides *which rows follow a hit*, and `search` then
+filters those by tag, kind and window -- so no score moves and the index owes
+the link nothing. With the patch, the same three runs cost 0, 0, 0 rebuilds,
+and the expansion returns the same 19/49/119 linked ids as before. The patch
+goes through `_patch`, not an assignment to `_by_id`: `_by_session` holds the
+same object (D-048).
+
+**The claim that was wrong.** The change first landed with a comment saying
+that without the patch `search(expand_refs=True)` "kept returning the neighbours
+from before the link until something else forced a reload". Measured: that
+symptom does not exist. Every read path opens with `_ensure_fresh()` -- `link`
+itself and `search` both -- so a dirty index was refreshed before anything was
+answered, and `expand_refs` was always correct. Mutation-tested: setting
+`_dirty = True` back, with the same `_by_id` patch, left `TestRefs`'s seven
+cases green.
+
+So the honest description is a *cost* bug, not a *staleness* bug. It paid a
+rebuild to become correct, once per call.
+
+**Why this is the third time.** D-042, D-048 and D-050 each end on the same
+lesson: a green test over an unexercised branch is not evidence. This one is
+sharper -- a *prose* claim about what a test protects is not evidence either.
+The mutation is what established the real defect, and it also established that
+the fix was worth keeping, just for a different reason than advertised.
+
+**Measured.** `tests/test_link_cost.py`, four cases, each observed failing
+first:
+
+- *The charge.* 49 links and one read must cost 0 rebuilds. Counting the loop
+  alone proves nothing -- `link` enters through `_ensure_fresh`, which turns the
+  flag into a rebuild at the *start* of the next call, so a standalone loop
+  measures N-1 and a loop of one measures 0. The trailing read is what makes
+  the last flag observable.
+- *The expansion still sees the link.* Cheapness must not be bought with a
+  stale row; this one is what the `_by_id` patch is actually for.
+- *A second link extends the same row.* `current + fresh` must start from the
+  patched value.
+- *The patch does not split the two views.* D-048's failure applied to `refs`:
+  `_by_id[a] is _by_session["s1"][0]` must still hold.
+
+Mutation-checked with three variants -- dirtying instead of patching, neither,
+and patching `_by_id` only -- and all three turn the suite red. Retrieval
+unchanged: hit@1 0.9500 / hit@5 1.0000 / hit@10 1.0000 / MRR 0.9613, abstention
+12/19, 516 tests pass.
+
+**Rejected.**
+
+- *Keep both the patch and the flag.* The patch makes the flag redundant for
+  correctness and harmful for cost; keeping it is paying the rebuild for
+  nothing.
+- *Guard the flag with "only dirty if not already dirty".* That is what already
+  happens -- the rebuild lands on the next call, once -- but "once" is still
+  once per *run* of links, which is the number that was wrong.
