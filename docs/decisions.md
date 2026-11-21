@@ -3761,3 +3761,110 @@ mutation.
 `d053_keys_probe.py`, `stats_after_probe.py`, `d053_mutation_probe.py` (the
 red/green check above).
 
+## D-054 A second axis: when the store believed it, not just when it was true
+
+**Context.** D-047 gave a fact a validity window and answered "what was true in
+March". That is one axis. It cannot answer a question a caller auditing its own
+history actually asks:
+
+```
+2026-01-15  deploy target is 192.0.2.10      (true, and believed)
+2026-06-01  deploy moved to 198.51.100.7     (true from here on)
+2026-08-10  the change is finally recorded   (believed from here on)
+
+search("deploy target", as_of="2026-07-01")
+```
+
+July was an instant when the world had already changed and this store did not
+know it. On the valid axis alone the answer is June's fact, which nobody had
+heard of yet -- a confident, dated, wrong answer with no field saying so. The
+valid window knows when something became true; nothing knew when the store
+learned it, so "what did we believe in July" was unanswerable by construction.
+
+**Decision.** Two more columns and one more argument, mirroring D-047.
+
+- `memories.known_from TEXT NOT NULL DEFAULT ''` and `known_to TEXT`, backfilled
+  from `created_at` on migration. An old row has exactly one claim about when it
+  became known, and that is `created_at`; the migration opens the window there
+  rather than failing to open.
+- `add(..., known_from=None)` and `remember(..., known_from=None)` pass it
+  through all three branches. `created_at` and `known_from` answer different
+  questions: when the row was written and when the store started holding the
+  belief. They coincide unless a correction is backdated.
+- `search(..., known_as_of=None)`. It filters on
+  `known_from <= known_as_of < known_to` and **composes with** `as_of` instead
+  of replacing it: both given means the answer must have been both true and
+  believed. Two dates, two questions, one AND.
+- `supersede` closes the transaction window at the replacement's `known_from`,
+  not at `_now()` and not at `valid_to`. Hearing about a change is a separate
+  event from the change: told in August about a June change, the store kept
+  trusting the old fact until August. `unsupersede` reopens it.
+- Half-open on this axis too, for the same reason as D-047: at the instant the
+  belief switched, exactly one memory answers, not two.
+- `_visible` gives the dates the same authority D-047 gave `as_of`: when either
+  axis is supplied, `include_superseded` loses its vote. It describes *now*
+  while the dates describe an instant, and letting "show me everything" widen a
+  dated read to every era at once would answer a July question with June's
+  belief -- the failure the axis exists to stop.
+- An unparseable `known_*` counts as *believed*, matching `_in_window`'s refusal
+  to convert a formatting mistake into data loss (D-018). A bad value reaching
+  `add()` raises `ValueError` instead of being silently rewritten.
+
+**Rejected.**
+
+- *Reuse `valid_to`/`valid_from` for the transaction axis.* One pair cannot hold
+  two independent facts. A fact backdated to January but recorded in August has
+  `valid_from = January` and `known_from = August`; collapsing them picks one
+  and silently answers the other question with it. That is not a loss of
+  precision, it is a wrong answer that looks dated.
+- *Alias `known_as_of` onto `as_of`.* Same collapse from the read side. It also
+  cannot express the interesting case at all -- the belief vacuum between when
+  something stopped being true and when the store found out.
+- *Store both axes in the `tokens` column as tagged prefixes.* `tokens` is an
+  index artefact, is rebuilt by `_touch_stats`, and is queried by the fuzzy
+  table. Putting a date in it makes every index path a date parser and every
+  date a candidate term.
+- *Default `known_to` to `_now()` when superseding.* `_now()` is when the
+  supersede call ran, which is a statement about the caller's clock, not about
+  when the belief changed. The replacement's `known_from` is the instant the new
+  belief was recorded, so it is the one that closes the old one.
+- *Let a model decide when the store learned something.* Rule 2 in AGENTS.md.
+  A caller that knows the date passes it; one that does not gets `created_at`,
+  which is honest about what is known.
+- *Give `known_as_of` precedence over `as_of` when both are present.* Both are
+  constraints, not alternatives. AND is the only composition that answers
+  "what was both true and believed then".
+
+**Measured.** `tests/test_bitemporal.py` grew from 20 to 33 cases on this axis
+(the 13 `known_*` cases, written before the implementation and each observed
+failing first), plus `tests/test_mcp_server.py::TestBitemporalThroughTools` and
+`tests/test_cli.py` round trips through real subprocesses. Full suite 552 passed,
+`ruff check` and `ruff format --check` clean on 98 files.
+
+Retrieval was not supposed to move and did not, digit for digit:
+
+```
+zh e2e        hit@1 0.9500  hit@5 1.0000  hit@10 1.0000  MRR 0.9613
+zh abstention 12/19 surface a missing term
+missing_terms keep 0.875   refuse 0.632   (identical to the D-047 baseline)
+PMB           active 42/43   total 74/77  (identical)
+```
+
+That is the point: a second date axis must not reorder anything when no date is
+asked for. A number that moved here would have meant the default read was
+consulting a window it was never given.
+
+**The note had to split, and a test was the only thing that proved it.** With
+only `known_as_of` supplied and an empty result, the old wording reported "no
+session shares any term with the query" -- a word that was in the corpus the
+whole time, just not believed yet. That is D-018's failure class wearing a
+second date. `_empty_note` now takes both dates and returns four sentences:
+`corpus_missing` first (it outranks both dates, being a fact about every era),
+then both axes, then `as_of` alone, then `known_as_of` alone. The test
+`test_an_empty_known_as_of_result_names_the_right_cause` was written first and
+failed with `assert 'shares any term' not in 'no session ...th the query'`.
+
+**Probes are local scratch and not committed**: `d054_tests_probe.py`,
+`d054_guard_probe.py`, `d054_note_mutation_probe.py` -- named rather than
+pointed at, following D-053.
+

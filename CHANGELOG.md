@@ -18,11 +18,34 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reaches the correction instead of losing it (D-045).
 - Recall rows carry `score_source`: the memory the score was computed against,
   when it differs from the row the result resolved to. Empty on an ordinary hit.
+- Facts are bitemporal. `add(...)` and `remember(...)` take `valid_from` (when
+  the fact was true) and `known_from` (when this store started believing it);
+  `search(...)` takes `as_of`, `known_as_of`, or both, and both means the answer
+  must have been true *and* believed at that instant. Every window is half-open.
+  Through MCP: `b4a_add`, `b4a_remember`, `b4a_supersede` and `b4a_recall` carry
+  `known_from` / `known_to` / `known_as_of`, and recall rows report all four
+  timestamps so a backdated row cannot pass for one that was always known
+  (D-047, D-054).
+- `supersede` closes the validity window at the replacement's `valid_from` and
+  the transaction window at the replacement's `known_from`, because hearing
+  about a change is a separate event from the change. `--known-to` overrides it,
+  and `unsupersede` reopens both.
+- An empty dated result names the cause it actually had — absent from the whole
+  corpus, not true in that era, or not believed yet — instead of reusing one
+  sentence for all three (D-054).
 - `bench/storage/probe.py` measures what the storage layer costs and where it
   stops being free: resident memory per index token, query latency by query
   shape, and the full index rebuild that follows a local write. The last one was
   invisible to every read-only benchmark, and it is the largest number in the
   set: 402 ms at 2,925 memories against 4 ms for a warm keyword query (D-043).
+
+### Changed
+
+- `search` computes idf for the query's own terms instead of walking the whole
+  vocabulary on every call: 2.08 ms to 0.01 ms per refresh on a 2,979-row copy
+  (D-052).
+- The fuzzy-correction table is built on first use rather than on every write.
+  A write no longer pays for a table the next read may never ask for (D-053).
 
 ## [0.1.0] - 2026-11-12
 

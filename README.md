@@ -473,7 +473,7 @@ unambiguous.
 | Capability | Status here |
 |---|---|
 | Structured memory (typed facts, preferences, entities) | **Partial.** `kind` is a free-form label, `tags` are scopes, `refs` are links. No schema, no validation. |
-| Temporal / graph memory (validity windows, relation evolution) | **Partial.** Facts carry a half-open `[valid_from, valid_to)` window and `search(..., as_of=)` answers a past-tense question from the era's rows (D-047); `supersede` closes the old window at the replacement's start. What is missing is the graph: one-hop `refs` (4/4 on PrecisionMemBench), no relation evolution across hops and no query-time traversal (D-024). |
+| Temporal / graph memory (validity windows, relation evolution) | **Partial.** Facts are bitemporal: a half-open `[valid_from, valid_to)` axis for when something was true and a half-open `[known_from, known_to)` axis for when this store believed it, queried by `as_of` and `known_as_of` and composable (D-047, D-054); `supersede` closes the validity window at the replacement's start and the belief at the replacement's `known_from`. What is missing is the graph: one-hop `refs` (4/4 on PrecisionMemBench), no relation evolution across hops and no query-time traversal (D-024). |
 | Conflict resolution | **Built.** `supersede(old, new)`; the replaced memory stops surfacing. PrecisionMemBench supersession category: 3/3. |
 | Write-path deduplication / pattern extraction | **Not built.** Extraction exists (`remember()`) and is **off by default** (D-023). Near-duplicates are reported by `duplicates_of`, never merged (D-028). |
 | Multi-retriever fusion | **Not built.** One retriever: BM25. |
@@ -500,12 +500,17 @@ in one passage (D-042) — LoCoMo hit@1 0.6826 → 0.7054 and MRR 0.7784 → 0.7
 with the Chinese benchmark, PrecisionMemBench, LongMemEval and keyword queries
 against the real store all measured unchanged.
 
-**New:** a fact is true for a window, not forever. `add(...)` takes
-`valid_from`, `supersede` closes the replaced window at the replacement's start
-rather than at `now()`, and `search(..., as_of=)` ranks only what was live at
-that instant (D-047). The window is half-open, so the switch instant belongs to
-exactly one fact, and an empty dated result says "as of" only when the corpus
-really held the word — the same split D-018 spent 27 false refusals separating.
+**New:** a fact is true for a window, and believed for a window — two axes, not
+one. `add(...)` takes `valid_from` and `known_from`; `supersede` closes the
+replaced validity window at the replacement's start and the replaced belief at
+the replacement's `known_from`, because hearing about a change is a separate
+event from the change. `search(..., as_of=)` ranks only what was live at that
+instant, `search(..., known_as_of=)` ranks only what this store believed then,
+and passing both requires the answer to have been both (D-047, D-054). Every
+window is half-open, so the switch instant belongs to exactly one fact, and an
+empty dated result names the cause it actually had — absent from the corpus,
+not true then, or not yet believed — the same split D-018 spent 27 false
+refusals separating.
 
 **Not built:** cross-session synthesis, multimodal, schema on `kind`,
 multi-retriever fusion, a recall scheduler, time-decayed forgetting,
@@ -517,7 +522,7 @@ on the store's own tokenisers (D-037), chunking LoCoMo sessions (D-037),
 minimum-span and early-position re-ranks (D-042).
 
 Release history is in [CHANGELOG.md](CHANGELOG.md). The
-[decision log](docs/decisions.md) records 53 entries; the
+[decision log](docs/decisions.md) records 54 entries; the
 [research notes](docs/research.md) and [landscape analysis](docs/landscape.md)
 cover the field.
 
