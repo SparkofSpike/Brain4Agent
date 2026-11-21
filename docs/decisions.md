@@ -3838,8 +3838,24 @@ learned it, so "what did we believe in July" was unanswerable by construction.
 **Measured.** `tests/test_bitemporal.py` grew from 20 to 33 cases on this axis
 (the 13 `known_*` cases, written before the implementation and each observed
 failing first), plus `tests/test_mcp_server.py::TestBitemporalThroughTools` and
-`tests/test_cli.py` round trips through real subprocesses. Full suite 552 passed,
+`tests/test_cli.py` round trips through real subprocesses. Full suite 555 passed,
 `ruff check` and `ruff format --check` clean on 98 files.
+
+**The inverted belief window was found by attacking the code, not by reading it.**
+`supersede` guarded the valid axis against `valid_to < valid_from` and did not
+guard the transaction axis. A replacement recorded *before* the fact it replaces
+was recorded therefore produced `[2026-08-01, 2026-02-01)` -- an empty window,
+so the old belief answered no `known_as_of` at all, including the instant it was
+actually held. It was reachable without any exotic input: two `b4a_remember`
+calls with `valid_from` but no `known_from` default to `now()`, and an explicit
+`known_to` earlier than that inverts the window. That is exactly how an existing
+MCP test was written, so the guard turned it red -- the test had been asserting a
+late belief while silently constructing an impossible one.
+`test_a_belief_window_that_ends_before_it_starts_is_refused` and
+`test_an_explicit_known_to_that_inverts_the_belief_is_refused` were added and
+observed failing first; `test_supersede_takes_an_known_to` was corrected to state
+its `known_from` values, because "the belief outlives the era" is only a
+meaningful claim when the belief started before the era ended.
 
 Retrieval was not supposed to move and did not, digit for digit:
 

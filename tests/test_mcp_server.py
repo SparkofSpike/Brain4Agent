@@ -516,16 +516,33 @@ class TestBitemporalThroughTools:
         assert len(server.store) == 0
 
     def test_supersede_takes_an_known_to(self, server: Server) -> None:
-        """The belief may outlive the era: the store can learn late."""
+        """The belief may outlive the era: the store can learn late.
+
+        The point is a belief that hardens *after* the fact itself changed --
+        true until 2026-06-01, believed until 2026-09-01. Both `known_from`
+        values have to be stated, or they default to `now()` and the explicit
+        `known_to` lands before them, which is an inverted belief window and is
+        refused (D-054).
+        """
         call(
             server,
             "b4a_remember",
-            {"content": "主库是 MySQL", "session_id": "before", "valid_from": "2026-01-15"},
+            {
+                "content": "主库是 MySQL",
+                "session_id": "before",
+                "valid_from": "2026-01-15",
+                "known_from": "2026-01-15",
+            },
         )
         call(
             server,
             "b4a_remember",
-            {"content": "主库已迁移 PostgreSQL", "session_id": "after", "valid_from": "2026-06-01"},
+            {
+                "content": "主库已迁移 PostgreSQL",
+                "session_id": "after",
+                "valid_from": "2026-06-01",
+                "known_from": "2026-01-15",
+            },
         )
         old = json.loads(text_of(call(server, "b4a_session", {"session_id": "before"})))[0]["id"]
         new = json.loads(text_of(call(server, "b4a_session", {"session_id": "after"})))[0]["id"]

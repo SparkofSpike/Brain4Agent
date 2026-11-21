@@ -1625,12 +1625,23 @@ class MemoryStore:
         else:
             believed_until = _instant(known_to)
         # A window that ends before it starts describes nothing, and would make
-        # the memory invisible under every ``as_of`` including its own era.
+        # the memory invisible under every ``as_of`` including its own era. The
+        # transaction axis has the same failure mode and needs the same guard: a
+        # replacement recorded before the fact it replaces was recorded yields an
+        # empty belief window, so the old belief answers no ``known_as_of`` at
+        # all -- not even the instant it was actually held. Refusing the write is
+        # better than storing a window that cannot contain anything.
         opens_at = _as_dt(old_mem.valid_from if old_mem is not None else None)
         closes_dt = _as_dt(closes_at)
         if opens_at is not None and closes_dt is not None and closes_dt < opens_at:
             raise ValueError(
                 f"valid_to {closes_at} is before valid_from {old_mem.valid_from}"  # type: ignore[union-attr]
+            )
+        known_opens = _as_dt(old_mem.known_from if old_mem is not None else None)
+        known_closes = _as_dt(believed_until)
+        if known_opens is not None and known_closes is not None and known_closes < known_opens:
+            raise ValueError(
+                f"known_to {believed_until} is before known_from {old_mem.known_from}"  # type: ignore[union-attr]
             )
 
         # The replacement inherits the old memory's index terms. Redirecting a hit

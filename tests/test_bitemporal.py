@@ -109,6 +109,52 @@ class TestTheWindowOnLink:
         assert old_mem.valid_to is None
         assert old_mem.superseded_by is None
 
+    def test_a_belief_window_that_ends_before_it_starts_is_refused(
+        self, store: MemoryStore
+    ) -> None:
+        """The transaction axis gets the same inverted-window check as the valid one.
+
+        `supersede` refuses a `valid_to` earlier than `valid_from` because that
+        window "describes nothing, and would make the memory invisible under
+        every `as_of` including its own era". The transaction axis is built the
+        same way and needs the same guard: a replacement recorded *before* the
+        fact it replaces was recorded produces `[2026-08-01, 2026-02-01)`, which
+        is empty, so the old belief answers no `known_as_of` at all -- not even
+        the instant it was held.
+        """
+        old = store.add(
+            "deploy target is 192.0.2.10",
+            session_id="old",
+            valid_from="2026-01-01",
+            known_from="2026-08-01",
+        )
+        new = store.add(
+            "deploy moved to 198.51.100.7",
+            session_id="new",
+            valid_from="2026-03-01",
+            known_from="2026-02-01",
+        )
+        with pytest.raises(ValueError):
+            store.supersede(old, new)
+
+    def test_an_explicit_known_to_that_inverts_the_belief_is_refused(
+        self, store: MemoryStore
+    ) -> None:
+        old = store.add(
+            "deploy target is 192.0.2.10",
+            session_id="old",
+            valid_from="2026-01-01",
+            known_from="2026-06-01",
+        )
+        new = store.add(
+            "deploy moved to 198.51.100.7",
+            session_id="new",
+            valid_from="2026-03-01",
+            known_from="2026-09-01",
+        )
+        with pytest.raises(ValueError):
+            store.supersede(old, new, known_to="2026-05-01")
+
 
 class TestAsOf:
     """The read that the windows exist for."""
