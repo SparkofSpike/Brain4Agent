@@ -3209,6 +3209,83 @@ Five mutations, each applied alone to the working tree and reverted:
   red. Recorded because a test that cannot fail is not evidence, and because
   the mutation was what found the blind spot, not review.
 
+## D-048 A patch replaces the row in both views, not just one
+
+**Context.** This is a bug that had been in the store since supersession
+existed, found while building `as_of` (D-047) -- not a feature of that commit.
+`_reload` and `add` assign the *same* `Memory` object to both `_by_id` and
+`_by_session`, so at load time there is exactly one value per row. Every
+in-place change then broke that: five `dc_replace` sites (`reinforce`,
+`_refresh_weights`, both halves of `supersede`, `unsupersede`) wrote the new
+object into `_by_id` only. `Memory` is frozen, so a corrected row is
+*necessarily* a different object, and `_by_session` kept the old one forever.
+
+Nothing repaired it, and the reason is structural rather than an oversight in
+one call site: none of those paths set `_dirty`, because no row's tokens
+changed -- `reinforce` and `decay` move `weight`, `supersede` moves
+`superseded_by` and `valid_to`, and the search index does not model any of
+them. `_ensure_fresh()` was therefore never asked to rebuild, and `session()`
+read a map nothing had touched.
+
+The symptom showed up in the CLI: `supersede` reported the window closed, and
+the very next line printed "now ends at None". The database and the ranking
+were both right; only the second map was stale.
+
+```
+                      _by_id           _by_session        database
+after supersede       valid_to set     valid_to None      valid_to set
+```
+
+**Decision.** One helper, `_patch(mem)`, replaces the object in `_by_id` and
+in the matching slot of `_by_session` in the same call, and every `dc_replace`
+site goes through it. A linear scan inside the session's turn list is cheap
+because the id is already in hand and no caller patches more than one row per
+operation.
+
+`_by_session_memory()` -- which backs the CLI's "now ends at" line and the id
+echo after `add` -- now refreshes before reading, and reads `_by_id` instead of
+walking `_by_session`. A long-lived MCP server holding a handle from startup
+would otherwise print a window that closed hours ago.
+
+**Why this could not wait for D-047's scope to be "done".** A stale `weight`
+only misranks, which is survivable. A stale `valid_to` reports a window that
+already closed, so `as_of` would answer a March question with a June fact --
+the exact failure D-047 exists to prevent, reintroduced through the second
+map. The feature could not ship honestly without the fix, which is why it
+travelled in the same commit rather than a later one.
+
+**Separate from D-027.** D-027 makes a *search hit* on a superseded row
+resolve to its replacement. That is about ranking and visibility, and it was
+always correct. D-048 is about the session view, which no search consults.
+
+**Measured.** `tests/test_bitemporal.py::TestTheTwoViewsAgree` (6 cases) covers
+`supersede`, `unsupersede`, `reinforce`, `decay` and two cross-handle reads of
+the same file. Suite 492 passed at the time; retrieval unchanged at hit@1
+0.9500 / hit@5 1.0000 / hit@10 1.0000 / MRR 0.9613, abstention 12/19.
+
+**The mutation worth recording.** Dropping the `_ensure_fresh()` from
+`_by_session_memory` left the suite **green**. Every other bitemporal test
+reads through `session()`, which had its own refresh, and the CLI tests shared
+one handle, so no test had a second handle reading a row the first had
+patched. The cross-handle test added with this fix
+(`test_a_by_id_read_sees_another_stores_write_when_it_is_not_the_owner`) fails
+under that mutation and passes without it -- it was written after the mutation
+escaped, to make the guard reachable. Third instance of the same lesson as
+D-042 and D-050: a green test over an unexercised branch is not evidence.
+
+**Rejected.**
+
+- *Keep two maps but copy the object into both on every read.* Turns every
+  read into a write and still leaves a window where they disagree.
+- *Drop `_by_session` and build the session view from `_by_id` on demand.*
+  `session()` is on the CLI and MCP read paths; a scan per call replaces a
+  stale value with a cost, and the two maps exist precisely because the
+  session order is rowid order that `_by_id` does not carry.
+- *Make `reinforce` set `_dirty` so the next read rebuilds.* Rebuilding the
+  whole index cannot repair `_by_session` at all -- `_reload` is what would
+  fix it, so this would pay a rebuild to fix nothing, and the flag is for the
+  search index, not the views.
+
 ## D-049 A write extends the index instead of dirtying it
 
 **Context.** D-046 left one asymmetry standing and said so: linking a correction
