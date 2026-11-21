@@ -493,6 +493,204 @@ class TestBitemporalThroughTools:
         assert row["valid_from"] == "2026-01-15T00:00:00+00:00"
         assert row["valid_to"] is None
 
+    def test_recall_rows_carry_the_transaction_window(self, server: Server) -> None:
+        """A backdated fact must not look like it had always been known."""
+        call(
+            server,
+            "b4a_remember",
+            {"content": "主库是 MySQL", "valid_from": "2026-01-15", "known_from": "2026-08-10"},
+        )
+        row = json.loads(text_of(call(server, "b4a_recall", {"query": "主库"})))["evidence"][0]
+        assert row["valid_from"] == "2026-01-15T00:00:00+00:00"
+        assert row["known_from"] == "2026-08-10T00:00:00+00:00"
+        assert row["known_to"] is None
+        # Two axes, two instants -- the pair is not decoration, it is the fact
+        # that the era and this store's belief are different things.
+        assert row["valid_from"] != row["known_from"]
+
+    def test_remember_rejects_a_non_instant_known_from(self, server: Server) -> None:
+        """Same courtesy as ``valid_from``: a mistyped date names the parameter."""
+        out = call(server, "b4a_remember", {"content": "主库是 MySQL", "known_from": "yesterday"})
+        assert out["result"]["isError"] is True
+        assert "ISO" in text_of(out)
+        assert len(server.store) == 0
+
+    def test_supersede_takes_an_known_to(self, server: Server) -> None:
+        """The belief may outlive the era: the store can learn late."""
+        call(
+            server,
+            "b4a_remember",
+            {"content": "主库是 MySQL", "session_id": "before", "valid_from": "2026-01-15"},
+        )
+        call(
+            server,
+            "b4a_remember",
+            {"content": "主库已迁移 PostgreSQL", "session_id": "after", "valid_from": "2026-06-01"},
+        )
+        old = json.loads(text_of(call(server, "b4a_session", {"session_id": "before"})))[0]["id"]
+        new = json.loads(text_of(call(server, "b4a_session", {"session_id": "after"})))[0]["id"]
+        out = call(
+            server,
+            "b4a_supersede",
+            {"old_id": old, "new_id": new, "known_to": "2026-09-01"},
+        )
+        assert out["result"]["isError"] is False, text_of(out)
+        turns = json.loads(text_of(call(server, "b4a_session", {"session_id": "before"})))
+        assert turns[0]["known_to"] == "2026-09-01T00:00:00+00:00"
+
+    def test_known_as_of_answers_what_was_believed(self, server: Server) -> None:
+        """July: the fact was already false, but nobody had told the store.
+
+        The same timeline the CLI and library tests use: true from January,
+        changed in June, learned in August.
+        """
+        call(
+            server,
+            "b4a_remember",
+            {
+                "content": "deploy is 192.0.2.10",
+                "session_id": "old",
+                "valid_from": "2026-01-15",
+                "known_from": "2026-01-15",
+            },
+        )
+        call(
+            server,
+            "b4a_remember",
+            {
+                "content": "deploy is 198.51.100.7",
+                "session_id": "new",
+                "valid_from": "2026-06-01",
+                "known_from": "2026-08-10",
+            },
+        )
+        old = json.loads(text_of(call(server, "b4a_session", {"session_id": "old"})))[0]["id"]
+        new = json.loads(text_of(call(server, "b4a_session", {"session_id": "new"})))[0]["id"]
+        call(server, "b4a_supersede", {"old_id": old, "new_id": new})
+
+        believed = json.loads(
+            text_of(call(server, "b4a_recall", {"query": "deploy", "known_as_of": "2026-07-01"}))
+        )
+        assert [e["session_id"] for e in believed["evidence"]] == ["old"]
+        corrected = json.loads(
+            text_of(call(server, "b4a_recall", {"query": "deploy", "known_as_of": "2026-09-01"}))
+        )
+        assert [e["session_id"] for e in corrected["evidence"]] == ["new"]
+
+    def test_the_two_axes_disagree_on_the_same_date(self, server: Server) -> None:
+        """One date, two questions, two answers -- the reason there are two."""
+        call(
+            server,
+            "b4a_remember",
+            {
+                "content": "deploy is 192.0.2.10",
+                "session_id": "old",
+                "valid_from": "2026-01-15",
+                "known_from": "2026-01-15",
+            },
+        )
+        call(
+            server,
+            "b4a_remember",
+            {
+                "content": "deploy is 198.51.100.7",
+                "session_id": "new",
+                "valid_from": "2026-06-01",
+                "known_from": "2026-08-10",
+            },
+        )
+        old = json.loads(text_of(call(server, "b4a_session", {"session_id": "old"})))[0]["id"]
+        new = json.loads(text_of(call(server, "b4a_session", {"session_id": "new"})))[0]["id"]
+        call(server, "b4a_supersede", {"old_id": old, "new_id": new})
+
+        believed = json.loads(
+            text_of(call(server, "b4a_recall", {"query": "deploy", "known_as_of": "2026-07-01"}))
+        )
+        happened = json.loads(
+            text_of(call(server, "b4a_recall", {"query": "deploy", "as_of": "2026-07-01"}))
+        )
+        assert [e["session_id"] for e in believed["evidence"]] == ["old"]
+        assert [e["session_id"] for e in happened["evidence"]] == ["new"]
+
+    def test_both_axes_at_once_must_both_agree(self, server: Server) -> None:
+        """Believed then and true then is not the same as either axis alone."""
+        call(
+            server,
+            "b4a_remember",
+            {
+                "content": "deploy is 192.0.2.10",
+                "session_id": "old",
+                "valid_from": "2026-01-15",
+                "known_from": "2026-01-15",
+            },
+        )
+        call(
+            server,
+            "b4a_remember",
+            {
+                "content": "deploy is 198.51.100.7",
+                "session_id": "new",
+                "valid_from": "2026-06-01",
+                "known_from": "2026-08-10",
+            },
+        )
+        old = json.loads(text_of(call(server, "b4a_session", {"session_id": "old"})))[0]["id"]
+        new = json.loads(text_of(call(server, "b4a_session", {"session_id": "new"})))[0]["id"]
+        call(server, "b4a_supersede", {"old_id": old, "new_id": new})
+
+        # True in March and believed in July: the old fact answers both.
+        both = json.loads(
+            text_of(
+                call(
+                    server,
+                    "b4a_recall",
+                    {"query": "deploy", "as_of": "2026-03-01", "known_as_of": "2026-07-01"},
+                )
+            )
+        )
+        assert [e["session_id"] for e in both["evidence"]] == ["old"]
+        # True in March but believed only from September: nothing satisfies both.
+        neither = json.loads(
+            text_of(
+                call(
+                    server,
+                    "b4a_recall",
+                    {"query": "deploy", "as_of": "2026-03-01", "known_as_of": "2026-09-01"},
+                )
+            )
+        )
+        assert neither["found"] is False
+        assert neither["corpus_missing"] == []
+
+    def test_an_empty_known_as_of_result_names_the_right_cause(self, server: Server) -> None:
+        """The words are in the corpus; the instant is what refused them.
+
+        An empty result has three causes and they are not interchangeable. When
+        only the transaction axis is given, "no session shares any term with the
+        query" reads as a statement about the whole corpus and sends the caller
+        hunting for a spelling mistake that does not exist -- the same false
+        attribution D-018 fixed for ``as_of``.
+        """
+        call(
+            server,
+            "b4a_remember",
+            {"content": "主库是 PostgreSQL", "known_from": "2026-08-10"},
+        )
+        payload = json.loads(
+            text_of(call(server, "b4a_recall", {"query": "主库", "known_as_of": "2026-07-01"}))
+        )
+        assert payload["found"] is False, payload
+        assert payload["corpus_missing"] == []
+        assert "shares any term" not in payload["note"], payload["note"]
+        assert "2026-07-01" in payload["note"], payload["note"]
+
+    def test_recall_rejects_a_non_instant_known_as_of(self, server: Server) -> None:
+        """--known-as-of is a date like --as-of, and fails the same way."""
+        call(server, "b4a_remember", {"content": "主库是 PostgreSQL"})
+        out = call(server, "b4a_recall", {"query": "主库", "known_as_of": "last tuesday"})
+        assert out["result"]["isError"] is True, out
+        assert "known_as_of" in text_of(out)
+
 
 class TestWire:
     @pytest.mark.parametrize("encoding", ["utf-8", "cp936", "ascii"])

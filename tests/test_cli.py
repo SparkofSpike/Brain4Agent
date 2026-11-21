@@ -302,7 +302,13 @@ def _memory_id(out: str) -> str:
     return line.split(": ", 1)[1]
 
 
-def _add(db: Path, text: str, session: str = "s1", valid_from: str | None = None) -> int:
+def _add(
+    db: Path,
+    text: str,
+    session: str = "s1",
+    valid_from: str | None = None,
+    known_from: str | None = None,
+) -> int:
     """``add`` with only the flags these tests care about.
 
     Kept as a helper because the bitemporal tests all store two dated facts
@@ -312,6 +318,8 @@ def _add(db: Path, text: str, session: str = "s1", valid_from: str | None = None
     argv = ["--db", str(db), "add", text, "--session", session]
     if valid_from is not None:
         argv += ["--valid-from", valid_from]
+    if known_from is not None:
+        argv += ["--known-from", known_from]
     return main(argv)
 
 
@@ -413,6 +421,67 @@ def test_unsupersede_nothing_to_undo(db: Path, capsys: pytest.CaptureFixture[str
 
     assert main(["--db", str(db), "unsupersede", mid]) == 1
     assert "nothing to undo" in capsys.readouterr().err
+
+
+def test_known_from_backdates_the_transaction_axis_only(
+    db: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--known-from`` moves when the store learned a fact, nothing else.
+
+    A fact can be true for months before anyone writes it down, and the two
+    dates are not interchangeable: backdating ``--known-from`` must not move
+    ``--valid-from``, or the same flag starts answering "when was it true"
+    with "when did we learn it".
+    """
+    assert _add(db, "deploy target 192.0.2.10", "s1", None, "2026-08-10") == 0
+    _memory_id(capsys.readouterr().out)
+
+    # Believed from August, so July cannot see it and September can.
+    assert main(["--db", str(db), "search", "deploy", "--known-as-of", "2026-07-01"]) == 1
+    assert "no evidence" in capsys.readouterr().out
+    assert main(["--db", str(db), "search", "deploy", "--known-as-of", "2026-09-01"]) == 0
+    assert "192.0.2.10" in capsys.readouterr().out
+
+    # No validity window was opened by the same flag, so an undated read finds
+    # it. Conflating the axes would have hidden this row from the present.
+    assert main(["--db", str(db), "search", "deploy"]) == 0
+    assert "192.0.2.10" in capsys.readouterr().out
+
+
+def test_the_two_axes_answer_different_questions(
+    db: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Same correction, and ``--known-as-of`` walks through the belief gap.
+
+    The old fact stopped being true in June but was believed until July; the
+    replacement had been true since June but was learned only in August. One
+    date reads the validity axis, the other the transaction axis, and the gap
+    between them is where the store believed nothing.
+    """
+    _add(db, "deploy target 192.0.2.10", "s1", "2026-01-15", "2026-01-15")
+    old = _memory_id(capsys.readouterr().out)
+    _add(db, "deploy moved to 198.51.100.7", "s2", "2026-06-01", "2026-08-10")
+    new = _memory_id(capsys.readouterr().out)
+
+    assert main(["--db", str(db), "supersede", old, new, "--known-to", "2026-07-01"]) == 0
+    capsys.readouterr()
+
+    # True in March: the validity axis still answers with the old fact.
+    assert main(["--db", str(db), "search", "deploy", "--as-of", "2026-03-01"]) == 0
+    assert "192.0.2.10" in capsys.readouterr().out
+
+    # Believed in June: the transaction axis answers with the old fact too.
+    assert main(["--db", str(db), "search", "deploy", "--known-as-of", "2026-06-15"]) == 0
+    assert "192.0.2.10" in capsys.readouterr().out
+
+    # Mid-July: the old fact stopped being believed and the new one is not yet
+    # believed. The gap is a real belief state, not a miss to paper over.
+    assert main(["--db", str(db), "search", "deploy", "--known-as-of", "2026-07-15"]) == 1
+    assert "no evidence" in capsys.readouterr().out
+
+    # September: believed, and now the new fact.
+    assert main(["--db", str(db), "search", "deploy", "--known-as-of", "2026-09-01"]) == 0
+    assert "198.51.100.7" in capsys.readouterr().out
 
 
 def test_add_prints_the_memory_id(db: Path, capsys: pytest.CaptureFixture[str]) -> None:

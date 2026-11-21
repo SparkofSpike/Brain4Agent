@@ -393,3 +393,183 @@ class TestTheTwoViewsAgree:
                     b.add("deploy is 198.51.100.7", session_id="s2"),
                 )
                 assert a.session("s1")[0].superseded_by is not None
+
+
+class TestTheTransactionAxis:
+    """What the store believed, which is not the same as what was true.
+
+    ``valid_*`` answers "when was this true". ``known_*`` answers "when did
+    this store hold that belief". A fact recorded today about last quarter has
+    a valid window opening in January and a transaction window opening today.
+    Asking the two axes the same date asks two different questions, and being
+    able to tell the answers apart is the whole of what "bitemporal" means.
+    """
+
+    def test_a_new_memory_begins_to_be_known_when_it_was_written(self, store: MemoryStore) -> None:
+        mid = store.add("deploy target is 192.0.2.10", session_id="s1")
+        mem = store.memory(mid)
+        assert mem is not None
+        assert mem.known_from == mem.created_at
+        assert mem.known_to is None
+
+    def test_backdating_a_fact_does_not_backdate_the_belief(self, store: MemoryStore) -> None:
+        """Recording what was true last quarter is not hearing it last quarter."""
+        mid = store.add(
+            "deploy target is 192.0.2.10",
+            session_id="s1",
+            valid_from="2026-01-15",
+            timestamp="2026-08-10",
+        )
+        mem = store.memory(mid)
+        assert mem is not None
+        assert mem.valid_from == "2026-01-15T00:00:00+00:00"
+        assert mem.known_from == "2026-08-10T00:00:00+00:00"
+
+    def test_supersede_records_when_the_belief_was_replaced(self, store: MemoryStore) -> None:
+        old = store.add(
+            "deploy target is 192.0.2.10",
+            session_id="s1",
+            valid_from="2026-01-15",
+            timestamp="2026-01-15",
+        )
+        new = store.add(
+            "deploy is 198.51.100.7",
+            session_id="s2",
+            valid_from="2026-06-01",
+            timestamp="2026-08-10",
+        )
+        assert store.supersede(old, new)
+        old_mem = store.memory(old)
+        assert old_mem is not None
+        # The fact stopped being true in June; the belief ended in August, when
+        # the correction finally arrived. Two events, two axes.
+        assert old_mem.valid_to == "2026-06-01T00:00:00+00:00"
+        assert old_mem.known_to == "2026-08-10T00:00:00+00:00"
+
+
+class TestKnownAsOf:
+    """``known_as_of`` answers "what did this store believe on that date".
+
+    The timeline is the one the README uses: the deploy target was 192.0.2.10
+    from January, it changed in June, and nobody wrote it down until August.
+    """
+
+    @pytest.fixture()
+    def timeline(self, store: MemoryStore) -> MemoryStore:
+        old = store.add(
+            "deploy target is 192.0.2.10",
+            session_id="s1",
+            valid_from="2026-01-15",
+            timestamp="2026-01-15",
+        )
+        new = store.add(
+            "deploy is 198.51.100.7",
+            session_id="s2",
+            valid_from="2026-06-01",
+            timestamp="2026-08-10",
+        )
+        assert store.supersede(old, new)
+        return store
+
+    def test_a_belief_stays_visible_after_its_validity_ended(self, timeline: MemoryStore) -> None:
+        """July: the fact was already false, but nobody had told the store."""
+        assert _results(timeline, "deploy", known_as_of="2026-07-01") == [
+            "deploy target is 192.0.2.10"
+        ]
+
+    def test_a_correction_is_invisible_before_it_was_written(self, timeline: MemoryStore) -> None:
+        assert "deploy is 198.51.100.7" not in _results(
+            timeline, "deploy", known_as_of="2026-07-01"
+        )
+
+    def test_after_the_correction_the_belief_is_the_new_one(self, timeline: MemoryStore) -> None:
+        assert _results(timeline, "deploy", known_as_of="2026-09-01") == ["deploy is 198.51.100.7"]
+
+    def test_the_two_axes_answer_different_questions_on_the_same_date(
+        self, timeline: MemoryStore
+    ) -> None:
+        """Same date, opposite answers. This is the only reason to have two."""
+        believed = _results(timeline, "deploy", known_as_of="2026-07-01")
+        happened = _results(timeline, "deploy", as_of="2026-07-01")
+        assert believed == ["deploy target is 192.0.2.10"]
+        assert happened == ["deploy is 198.51.100.7"]
+
+    def test_both_axes_at_once_must_both_agree(self, timeline: MemoryStore) -> None:
+        # Believed in July and true in March: the old fact answers both.
+        assert _results(timeline, "deploy", as_of="2026-03-01", known_as_of="2026-07-01") == [
+            "deploy target is 192.0.2.10"
+        ]
+        # Believed in September, woke up in March, and nothing satisfies both:
+        # the old fact was not believed yet, the new one was not true yet.
+        assert _results(timeline, "deploy", as_of="2026-03-01", known_as_of="2026-09-01") == []
+
+    def test_a_question_before_anything_was_known_returns_nothing(
+        self, timeline: MemoryStore
+    ) -> None:
+        assert _results(timeline, "deploy", known_as_of="2025-12-01") == []
+
+    def test_the_transaction_window_is_half_open_at_the_end(self, timeline: MemoryStore) -> None:
+        """The instant a correction lands belongs to the correction alone."""
+        assert _results(timeline, "deploy", known_as_of="2026-08-10") == ["deploy is 198.51.100.7"]
+
+    def test_the_default_read_ignores_the_transaction_axis(self, timeline: MemoryStore) -> None:
+        assert _results(timeline, "deploy") == ["deploy is 198.51.100.7"]
+
+    def test_unsupersede_reopens_the_transaction_window(self, timeline: MemoryStore) -> None:
+        old = next(m.id for m in timeline.session("s1"))
+        assert timeline.unsupersede(old)
+        old_mem = timeline.memory(old)
+        assert old_mem is not None
+        assert old_mem.known_to is None
+        # Believed again from the moment the link was withdrawn, so a September
+        # question sees both facts rather than neither.
+        assert "deploy target is 192.0.2.10" in _results(
+            timeline, "deploy", known_as_of="2026-09-01"
+        )
+
+    def test_a_bad_instant_is_refused_not_ignored(self, timeline: MemoryStore) -> None:
+        with pytest.raises(ValueError):
+            timeline.search("deploy", known_as_of="last summer")
+
+
+class TestExistingDatabasesOnTheTransactionAxis:
+    """A store written before this feature knew it all along; nobody had asked."""
+
+    def test_old_rows_are_believed_known_since_they_were_written(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "brain.db"
+            db = sqlite3.connect(str(path))
+            db.executescript(
+                """
+                CREATE TABLE memories (
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+                    content TEXT NOT NULL, created_at TEXT NOT NULL,
+                    tokens TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'raw',
+                    importance REAL NOT NULL DEFAULT 0.5,
+                    entities TEXT NOT NULL DEFAULT '', source_text TEXT,
+                    tags TEXT NOT NULL DEFAULT '', superseded_by TEXT,
+                    refs TEXT NOT NULL DEFAULT '',
+                    fingerprint INTEGER NOT NULL DEFAULT 0,
+                    accesses INTEGER NOT NULL DEFAULT 0,
+                    weight REAL NOT NULL DEFAULT 0.5
+                );
+                """
+            )
+            db.execute(
+                "INSERT INTO memories (id, session_id, role, content, created_at)"
+                " VALUES ('oldrow', 's1', 'user', 'deploy target is 192.0.2.10',"
+                " '2026-01-15T09:00:00+00:00')"
+            )
+            db.commit()
+            db.close()
+
+            with MemoryStore(path) as store:
+                mem = store.memory("oldrow")
+                assert mem is not None
+                # The only evidence of when this was heard is when it was
+                # written, so the transaction window opens there.
+                assert mem.known_from == "2026-01-15T09:00:00+00:00"
+                assert mem.known_to is None
+                assert _results(store, "deploy", known_as_of="2026-02-01") == [
+                    "deploy target is 192.0.2.10"
+                ]

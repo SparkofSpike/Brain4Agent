@@ -63,6 +63,7 @@ def cmd_add(args: argparse.Namespace) -> int:
                 role=args.role,
                 tags=tuple(args.tags),
                 valid_from=args.valid_from,
+                known_from=args.known_from,
             )
         except ValueError as exc:
             return _bad_value(exc)
@@ -93,6 +94,7 @@ def cmd_remember(args: argparse.Namespace) -> int:
                 role=args.role,
                 tags=tuple(args.tags),
                 valid_from=args.valid_from,
+                known_from=args.known_from,
             )
         except ValueError as exc:
             return _bad_value(exc)
@@ -202,6 +204,7 @@ def cmd_search(args: argparse.Namespace) -> int:
                 top_k=args.top_k,
                 tags=tuple(args.tags) or None,
                 as_of=args.as_of,
+                known_as_of=args.known_as_of,
             )
         except ValueError as exc:
             return _bad_value(exc)
@@ -380,7 +383,12 @@ def cmd_supersede(args: argparse.Namespace) -> int:
     store = _open(args)
     try:
         try:
-            linked = store.supersede(args.old, args.new, valid_to=args.valid_to)
+            linked = store.supersede(
+                args.old,
+                args.new,
+                valid_to=args.valid_to,
+                known_to=args.known_to,
+            )
         except ValueError as exc:
             return _bad_value(exc)
         if not linked:
@@ -437,6 +445,17 @@ def build_parser() -> argparse.ArgumentParser:
             "recorded separately from when it was learned"
         ),
     )
+    a.add_argument(
+        "--known-from",
+        dest="known_from",
+        default=None,
+        metavar="WHEN",
+        help=(
+            "when you came to know this, if that is not now (ISO instant); the "
+            "other axis: --valid-from says when it was true, this says when the "
+            "store started believing it"
+        ),
+    )
     a.set_defaults(func=cmd_add)
 
     r = sub.add_parser("remember", help="distil a turn into durable memories")
@@ -452,6 +471,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "when this became true, if that is not now (ISO instant, e.g. 2026-01-15); "
             "recorded separately from when it was learned"
+        ),
+    )
+    r.add_argument(
+        "--known-from",
+        dest="known_from",
+        default=None,
+        metavar="WHEN",
+        help=(
+            "when you came to know this, if that is not now (ISO instant); "
+            "survives distillation, unlike a value inferred from the text"
         ),
     )
     r.set_defaults(func=cmd_remember)
@@ -474,6 +503,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "ask the question as it stood at an ISO instant, e.g. 2026-03-01; "
             "only memories whose validity window covers that instant are shown"
+        ),
+    )
+    s.add_argument(
+        "--known-as-of",
+        dest="known_as_of",
+        default=None,
+        metavar="WHEN",
+        help=(
+            "ask what the store believed at an ISO instant, true or not; filters "
+            "the transaction window instead of the validity window"
         ),
     )
     s.set_defaults(func=cmd_search)
@@ -520,6 +559,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "when the old fact stopped being true, if that differs from when the "
             "replacement starts (ISO instant); defaults to the replacement's valid_from"
+        ),
+    )
+    sp.add_argument(
+        "--known-to",
+        dest="known_to",
+        default=None,
+        metavar="WHEN",
+        help=(
+            "when the store stopped believing the old memory (ISO instant); "
+            "defaults to the replacement's known_from -- when the correction was "
+            "recorded, not when it took effect"
         ),
     )
     sp.set_defaults(func=cmd_supersede)

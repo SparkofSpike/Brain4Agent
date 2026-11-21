@@ -157,7 +157,9 @@ CREATE TABLE IF NOT EXISTS memories (
     accesses    INTEGER NOT NULL DEFAULT 0,
     weight      REAL NOT NULL DEFAULT 0.5,
     valid_from  TEXT NOT NULL DEFAULT '',
-    valid_to    TEXT
+    valid_to    TEXT,
+    known_from  TEXT NOT NULL DEFAULT '',
+    known_to    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_memories_session ON memories(session_id);
 CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at);
@@ -213,6 +215,17 @@ class Memory:
     # memory is still current. Half-open: [valid_from, valid_to).
     valid_from: str = ""
     valid_to: str | None = None
+    # The transaction axis: when this store came to hold the belief, and when it
+    # stopped holding it. ``valid_*`` is about the world; ``known_*`` is about
+    # us. A fact backdated to January but written down in August has a valid
+    # window opening in January and a transaction window opening in August.
+    # Without the second pair a store can only answer "what is true now" and
+    # "what was true then", never "what did we believe then" -- and a caller
+    # auditing its own history is asking the third question.
+    # `known_from` defaults to ``created_at``; an empty ``known_to`` means the
+    # store still holds the belief. Half-open: [known_from, known_to).
+    known_from: str = ""
+    known_to: str | None = None
 
 
 def _now() -> str:
@@ -345,12 +358,22 @@ class MemoryStore:
             # because a column default cannot reference another column.
             ("valid_from", "ALTER TABLE memories ADD COLUMN valid_from TEXT NOT NULL DEFAULT ''"),
             ("valid_to", "ALTER TABLE memories ADD COLUMN valid_to TEXT"),
+            # The transaction axis. A row written before it has only one claim
+            # about when it became known -- ``created_at`` -- so that is where
+            # the window opens, and nothing closes it: the store never recorded
+            # losing the belief, because it had nowhere to record it.
+            (
+                "known_from",
+                "ALTER TABLE memories ADD COLUMN known_from TEXT NOT NULL DEFAULT ''",
+            ),
+            ("known_to", "ALTER TABLE memories ADD COLUMN known_to TEXT"),
         ):
             if column not in cols:
                 db.execute(ddl)
         # Backfill, not a default: the window opens where the row said it was
         # written. Also covers rows this migration itself just created.
         db.execute("UPDATE memories SET valid_from = created_at WHERE valid_from = ''")
+        db.execute("UPDATE memories SET known_from = created_at WHERE known_from = ''")
 
     def close(self) -> None:
         self._db.close()
@@ -369,7 +392,8 @@ class MemoryStore:
         rows = self._db.execute(
             "SELECT id, session_id, role, content, created_at, tokens,"
             " kind, importance, entities, source_text, tags, superseded_by, refs,"
-            " fingerprint, accesses, weight, valid_from, valid_to"
+            " fingerprint, accesses, weight, valid_from, valid_to,"
+            " known_from, known_to"
             " FROM memories ORDER BY rowid"
         ).fetchall()
         self._by_session = {}
@@ -398,6 +422,8 @@ class MemoryStore:
             weight,
             valid_from,
             valid_to,
+            known_from,
+            known_to,
         ) in rows:
             mem = Memory(
                 id=mid,
@@ -417,6 +443,8 @@ class MemoryStore:
                 weight=weight,
                 valid_from=valid_from or created,
                 valid_to=valid_to or None,
+                known_from=known_from or created,
+                known_to=known_to or None,
             )
             self._by_session.setdefault(sid, []).append(mem)
             self._id_to_session[mid] = sid
@@ -544,6 +572,7 @@ class MemoryStore:
         refs: tuple[str, ...] | list[str] = (),
         index_text: str | None = None,
         valid_from: str | None = None,
+        known_from: str | None = None,
     ) -> str:
         """Store one turn. Returns its id.
 
@@ -590,6 +619,11 @@ class MemoryStore:
         # sort before every instant of that same day.
         ts = _instant(timestamp) if timestamp else _now()
         since = _instant(valid_from) if valid_from else ts
+        # The transaction axis opens where the store learned it, which by
+        # default is when it was written. A backdated correction has a different
+        # answer on purpose: the fact started being true in January, the store
+        # started believing it in August.
+        learned = _instant(known_from) if known_from else ts
         index_fn, _ = _cached_tokenizers()
         # index_source keeps the original turn in the matching index as well as
         # in source_text. A distilled memory is easier to read but can wash out
@@ -618,8 +652,9 @@ class MemoryStore:
             "INSERT INTO memories"
             " (id, session_id, role, content, created_at, tokens,"
             " kind, importance, entities, source_text, tags, superseded_by, refs,"
-            " fingerprint, accesses, weight, valid_from, valid_to)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " fingerprint, accesses, weight, valid_from, valid_to,"
+            " known_from, known_to)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         params = (
             mid,
@@ -639,6 +674,8 @@ class MemoryStore:
             0,
             clamped_importance,
             since,
+            None,
+            learned,
             None,
         )
         if self._defer_commit:
@@ -667,6 +704,8 @@ class MemoryStore:
             weight=clamped_importance,
             valid_from=since,
             valid_to=None,
+            known_from=learned,
+            known_to=None,
         )
         self._by_session.setdefault(sid, []).append(mem)
         self._id_to_session[mid] = sid
@@ -783,6 +822,7 @@ class MemoryStore:
         extractor: Extractor | None = None,
         tags: tuple[str, ...] | list[str] = (),
         valid_from: str | None = None,
+        known_from: str | None = None,
     ) -> list[str]:
         """Store a turn by distilling it into durable memories.
 
@@ -804,13 +844,27 @@ class MemoryStore:
         ext = extractor if extractor is not None else self._resolve_extractor()
         if ext is None:
             return [
-                self.add(text, session_id=session_id, role=role, tags=tags, valid_from=valid_from)
+                self.add(
+                    text,
+                    session_id=session_id,
+                    role=role,
+                    tags=tags,
+                    valid_from=valid_from,
+                    known_from=known_from,
+                )
             ]
 
         result = ext.extract(text)
         if not result.ok:
             return [
-                self.add(text, session_id=session_id, role=role, tags=tags, valid_from=valid_from)
+                self.add(
+                    text,
+                    session_id=session_id,
+                    role=role,
+                    tags=tags,
+                    valid_from=valid_from,
+                    known_from=known_from,
+                )
             ]
         if not result.memories:
             return []
@@ -829,6 +883,7 @@ class MemoryStore:
                     source_text=text,
                     tags=tags,
                     valid_from=valid_from,
+                    known_from=known_from,
                 )
             )
         return ids
@@ -1026,6 +1081,7 @@ class MemoryStore:
         expand_refs: bool = False,
         weight_blend: float = 0.0,
         as_of: str | None = None,
+        known_as_of: str | None = None,
     ) -> SearchResult:
         """Retrieve sessions and report the checks that need no model.
 
@@ -1054,6 +1110,15 @@ class MemoryStore:
         visible when ``valid_from <= as_of < valid_to`` -- and
         ``include_superseded`` is ignored, because it describes *now* while
         ``as_of`` describes an era.
+
+        ``known_as_of`` asks the other question: what did this store *believe* at
+        an instant, regardless of whether the belief was true then. It filters on
+        the transaction window -- ``known_from <= known_as_of < known_to`` -- and
+        composes with ``as_of`` rather than replacing it: give both and the answer
+        must have been both true and believed. A backdated correction is the case
+        that needs the split: told in August about a change that happened in June,
+        the store cannot answer "what did we believe in July" from the valid window
+        alone -- it would say June's fact, which nobody had heard of yet.
         """
         if top_k < 1:
             raise ValueError(f"top_k must be at least 1, got {top_k}")
@@ -1064,6 +1129,12 @@ class MemoryStore:
             at = _as_dt(as_of)
             if at is None:
                 raise ValueError(f"as_of is not an ISO instant: {as_of!r}")
+
+        believed_at: datetime | None = None
+        if known_as_of is not None:
+            believed_at = _as_dt(known_as_of)
+            if believed_at is None:
+                raise ValueError(f"known_as_of is not an ISO instant: {known_as_of!r}")
 
         # Which memory each score actually belongs to, for the rows that were
         # redirected to a replacement. Empty on the unfiltered path, where no
@@ -1076,6 +1147,7 @@ class MemoryStore:
             or not include_superseded
             or expand_refs
             or at is not None
+            or believed_at is not None
         )
         if filtering:
             # Filtering after a fixed top_k*3 window silently empties the result
@@ -1095,14 +1167,18 @@ class MemoryStore:
                 # With a date given, the window replaces the redirect: following
                 # ``superseded_by`` would answer March with June's memory, which
                 # is the failure ``as_of`` exists to prevent. The row that was
-                # true in March is in this candidate set already.
-                if at is not None:
+                # true in March is in this candidate set already. ``known_as_of``
+                # has the same reason from the other side: the hit on the old
+                # fact is the belief that was actually held, and redirecting it
+                # to the replacement -- which the store had not yet been told
+                # about at that instant -- would erase the very history asked for.
+                if at is not None or believed_at is not None:
                     target = mid
                 else:
                     target = mid if include_superseded else self._current(mid)
                 if target is None or target in seen:
                     continue
-                if not self._visible(target, tags, kinds, include_superseded, at):
+                if not self._visible(target, tags, kinds, include_superseded, at, believed_at):
                     continue
                 seen.add(target)
                 hits.append((target, score))
@@ -1130,8 +1206,8 @@ class MemoryStore:
         # 主库" -- telling the caller the concept was unknown when the truth was
         # that it was unknown *then*. Same shape as the false refusals D-018
         # spent 27 abstentions to name, so the two questions get two inputs.
-        if at is not None:
-            by_session, session_text, id_to_session = self._era(at)
+        if at is not None or believed_at is not None:
+            by_session, session_text, id_to_session = self._era(at, believed_at)
             corpus_texts: list[str] | None = list(self._session_text.values())
         else:
             by_session, session_text, id_to_session = (
@@ -1147,7 +1223,7 @@ class MemoryStore:
             # for one of the top_k slots. Expanding before truncating would let a
             # high-scoring relation push out everything else and then keep its
             # refs anyway.
-            hits = self._with_refs(hits[:top_k], tags, kinds, include_superseded, at)
+            hits = self._with_refs(hits[:top_k], tags, kinds, include_superseded, at, believed_at)
             return self._annotate(
                 build_evidence(
                     query=query,
@@ -1295,6 +1371,7 @@ class MemoryStore:
         kinds: Sequence[str] | None,
         include_superseded: bool,
         as_of: datetime | None = None,
+        known_as_of: datetime | None = None,
     ) -> list[tuple[str, float]]:
         """Append referenced memories after the hits that point at them.
 
@@ -1311,7 +1388,7 @@ class MemoryStore:
             for ref in mem.refs:
                 if ref in seen:
                     continue
-                if not self._visible(ref, tags, kinds, include_superseded, as_of):
+                if not self._visible(ref, tags, kinds, include_superseded, as_of, known_as_of):
                     continue
                 seen.add(ref)
                 out.append((ref, score))
@@ -1378,16 +1455,23 @@ class MemoryStore:
         kinds: Sequence[str] | None,
         include_superseded: bool,
         as_of: datetime | None = None,
+        known_as_of: datetime | None = None,
     ) -> bool:
         mem = self._by_id.get(memory_id)
         if mem is None:
             return True
-        if as_of is not None:
+        if as_of is not None or known_as_of is not None:
             # A date decides visibility on its own. ``include_superseded`` asks
             # about *now*, and letting it widen a dated read to every era at
             # once would answer a March question with June's memory -- the exact
             # failure the window exists to prevent.
-            if not self._in_window(mem, as_of):
+            #
+            # With both axes given the answer must satisfy both: a memory the
+            # store had not yet been told about is not something it believed, no
+            # matter what the valid window says.
+            if as_of is not None and not self._in_window(mem, as_of):
+                return False
+            if known_as_of is not None and not self._believed(mem, known_as_of):
                 return False
         elif not include_superseded and mem.superseded_by:
             return False
@@ -1419,7 +1503,31 @@ class MemoryStore:
         closes = _as_dt(mem.valid_to)
         return closes is None or at < closes
 
-    def _era(self, at: datetime) -> tuple[dict[str, list[Memory]], dict[str, str], dict[str, str]]:
+    @staticmethod
+    def _believed(mem: Memory, at: datetime) -> bool:
+        """Did this store hold ``mem`` as its belief at ``at``?
+
+        The transaction axis, half-open: [known_from, known_to). Deliberately
+        separate from ``_in_window`` because it answers a different question --
+        when we learned it, not when it became true. A fact can be true for
+        months before anyone writes it down, and a store that conflates the two
+        cannot say when it started knowing something.
+
+        ``known_from`` falls back to ``created_at`` for the same reason
+        ``valid_from`` does: a row written before the column existed has only
+        one claim about when it became known. A corrupt ``known_from`` counts as
+        believed, matching ``_in_window``'s refusal to turn a formatting
+        mistake into data loss.
+        """
+        opens = _as_dt(mem.known_from) or _as_dt(mem.created_at)
+        if opens is not None and at < opens:
+            return False
+        closes = _as_dt(mem.known_to)
+        return closes is None or at < closes
+
+    def _era(
+        self, at: datetime | None, believed_at: datetime | None = None
+    ) -> tuple[dict[str, list[Memory]], dict[str, str], dict[str, str]]:
         """The store as it stood at ``at``: same three maps, filtered by window.
 
         Needed because presence checks read `session_text` and coverage reads it
@@ -1430,12 +1538,21 @@ class MemoryStore:
         ``sessions_searched`` deliberately stays the whole store's count: a
         session that exists but says nothing yet was searched, and claiming
         otherwise would make an empty result look like a missing session.
+
+        Either axis may be omitted (``None``), in which case it does not filter:
+        ``as_of`` alone asks what was true, ``known_as_of`` alone asks what was
+        believed, and both together ask the intersection.
         """
         by_session: dict[str, list[Memory]] = {}
         session_text: dict[str, str] = {}
         id_to_session: dict[str, str] = {}
         for sid, turns in self._by_session.items():
-            live = [m for m in turns if self._in_window(m, at)]
+            live = [
+                m
+                for m in turns
+                if (at is None or self._in_window(m, at))
+                and (believed_at is None or self._believed(m, believed_at))
+            ]
             if not live:
                 continue
             by_session[sid] = live
@@ -1464,7 +1581,9 @@ class MemoryStore:
             return dc_replace(mem, accesses=row[0])
         return mem
 
-    def supersede(self, old_id: str, new_id: str, *, valid_to: str | None = None) -> bool:
+    def supersede(
+        self, old_id: str, new_id: str, *, valid_to: str | None = None, known_to: str | None = None
+    ) -> bool:
         """Mark ``old_id`` as replaced by ``new_id``, and close its window.
 
         Returns False when either id is unknown, rather than raising: a caller
@@ -1477,6 +1596,11 @@ class MemoryStore:
         every instant between when it stopped being true and when somebody got
         around to recording the change. Pass ``valid_to`` when the two really do
         differ, which they do when a change was decided before it was announced.
+
+        The transaction axis closes separately and defaults to the replacement's
+        ``known_from``: the old belief stops being held exactly when the new one
+        starts. That is usually ``now()`` -- later than ``valid_to`` -- because
+        hearing about a change is a separate event from the change itself.
         """
         self._ensure_chain_fresh()
         if old_id not in self._by_id or new_id not in self._by_id:
@@ -1492,6 +1616,14 @@ class MemoryStore:
             closes_at = new_mem.valid_from if new_mem is not None else _now()
         else:
             closes_at = _instant(valid_to)
+        # The belief ended when the replacement was recorded, which is the
+        # replacement's own ``known_from`` -- not its ``valid_from``. A store told
+        # in August about a change that happened in June kept trusting the old
+        # fact until August.
+        if known_to is None:
+            believed_until = new_mem.known_from if new_mem is not None else _now()
+        else:
+            believed_until = _instant(known_to)
         # A window that ends before it starts describes nothing, and would make
         # the memory invisible under every ``as_of`` including its own era.
         opens_at = _as_dt(old_mem.valid_from if old_mem is not None else None)
@@ -1544,15 +1676,19 @@ class MemoryStore:
 
         with self._db:
             self._db.execute(
-                "UPDATE memories SET superseded_by = ?, valid_to = ? WHERE id = ?",
-                (new_id, closes_at, old_id),
+                "UPDATE memories SET superseded_by = ?, valid_to = ?, known_to = ? WHERE id = ?",
+                (new_id, closes_at, believed_until, old_id),
             )
         # The index is deferred (see _ensure_chain_fresh), so the in-memory rows
         # have to carry what the database just wrote. Without this the next call's
         # cycle check walks a chain that has already advanced, and a search keeps
         # returning the superseded row.
         if old_mem is not None:
-            self._patch(dc_replace(old_mem, superseded_by=new_id, valid_to=closes_at))
+            self._patch(
+                dc_replace(
+                    old_mem, superseded_by=new_id, valid_to=closes_at, known_to=believed_until
+                )
+            )
         # The replacement's own columns changed too: it inherited the old row's
         # terms and tags above. Patch its tags here so the row a search returns
         # is not the one row left stale.
@@ -1599,14 +1735,17 @@ class MemoryStore:
             return False
         with self._db:
             self._db.execute(
-                "UPDATE memories SET superseded_by = NULL, valid_to = NULL WHERE id = ?",
+                "UPDATE memories SET superseded_by = NULL, valid_to = NULL, known_to = NULL"
+                " WHERE id = ?",
                 (old_id,),
             )
         # Same reason as supersede: the deferred rebuild means _by_id must
         # reflect the unlink, or a subsequent search keeps withholding a memory
         # the database has already restored. The window reopens with it, or
-        # ``as_of`` would still see the old fact as closed.
-        self._patch(dc_replace(mem, superseded_by=None, valid_to=None))
+        # ``as_of`` would still see the old fact as closed. The transaction
+        # window reopens too: the store holds the belief again, so asking what
+        # it believed last month must include it.
+        self._patch(dc_replace(mem, superseded_by=None, valid_to=None, known_to=None))
         # Nothing here touches a memory's terms, so the index is already correct
         # and the past “rebuild on next query” was pure waste -- 375.9 ms of it,
         # measured on 2930 rows (D-050). Visibility is restored by the chain
