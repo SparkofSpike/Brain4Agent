@@ -203,6 +203,19 @@ def content_words(text: str) -> list[str]:
     if jieba is None:
         return [t for t in word_tokens(text) if _is_entity_like(t)]
 
+    # This import is a second, separate cold start: jieba itself is loaded when
+    # the store opens, but posseg builds its word/tag table on first use. Three
+    # cold processes: 387.9 / 405.4 / 413.0 ms for `import jieba.posseg` alone --
+    # on top of the 789.9 / 799.2 / 809.8 ms the main dict already costs.
+    # (cProfile reports 790 ms for this import and blames `load_word_tag`'s
+    # 349,046 byte decodes; that is profiler accounting on a C-level loop, not
+    # the import's real cost. Trust the wall clock.)
+    # It lands on the query clock, not on open, and in an incremental-index
+    # profile it looks exactly like a rebuild that should not be happening. It
+    # is not: a resident process pays it once, and the POS filter is not
+    # optional -- dropping it takes keep_rate from 0.875 to 0.325 (D-018). Do
+    # not move this to module scope: that would put the cost on every process that
+    # imports the package, including ones that never search.
     import jieba.posseg as pseg
 
     out: list[str] = []

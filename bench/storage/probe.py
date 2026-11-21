@@ -168,11 +168,15 @@ def resident_footprint(path: Path) -> tuple[int, float, float]:
 def rebuild_after_write_cost(path: Path, repeats: int = 3) -> float:
     """ms for the first search after a local write.
 
-    This is the cost the design actually pays and the one easiest to miss.
-    `add()` marks the store dirty (`store.py`); the next `search()` calls
-    `_ensure_fresh`, sees the flag and rebuilds the whole index. A read-only
-    benchmark never touches this path, which is why an earlier version of this
-    probe reported only the open-time rebuild and made writes look free.
+    This is the cost the design actually pays and the one easiest to miss, so it
+    is measured even though D-049 made it cheap. The history matters to whoever
+    reads the number: `add()` used to set `_dirty`, and the next `search()`
+    rebuilt the whole index -- 408 ms on a 2,930-row store, where the truth is
+    13-17 ms. A read-only benchmark never touches this path, which is why an
+    earlier version of this probe reported only the open-time rebuild and made
+    writes look free. Keep measuring it: the deferred stats pass
+    (`BM25._touch_stats`, ~11 ms) still lands here, and a regression that
+    reinstates the dirty flag would show up in this column and nowhere else.
     """
     times: list[float] = []
     with MemoryStore(path) as store:
@@ -359,7 +363,7 @@ def report(path: Path, label: str, json_out: Path | None) -> int:
     print(f"resident per token     {per_token_b:.0f} bytes")
     print(f"full scan (16 cols)    {scan:.2f} ms")
     print(f"open (build index)     {opened:.2f} ms")
-    print(f"search after a write   {rebuild:.1f} ms   <- whole index rebuilt")
+    print(f"search after a write   {rebuild:.1f} ms   <- incremental, stats deferred")
     for kind, ms in per_bucket.items():
         print(f"query {kind:<10}      {ms:.2f} ms")
     print(f"write per search       {write:.3f} ms  (1 commit, 5 rows)")

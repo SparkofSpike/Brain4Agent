@@ -3208,3 +3208,120 @@ Five mutations, each applied alone to the working tree and reverted:
   admits it): `test_expand_refs_respects_the_window_it_is_asked_about` ->
   red. Recorded because a test that cannot fail is not evidence, and because
   the mutation was what found the blind spot, not review.
+
+## D-049 A write extends the index instead of dirtying it
+
+**Context.** D-046 left one asymmetry standing and said so: linking a correction
+no longer rebuilt the index, but `add()` still did not extend it. `add()` appended
+the row to the in-memory row lists and set `_dirty = True` in the unbatched case,
+so the *first* search after any write paid a full rebuild. D-046's "the rebuild
+happens once, on the next search, instead of once per link" is the same cost
+seen from the other side: once is still a whole corpus walk.
+
+Measured on a 2,930-row copy as a HEAD-vs-working-tree A/B (`ab_incremental.py`,
+median of 3, warm process, ms):
+
+```
+                              HEAD cf16ea7    working tree
+add                                  2.22           3.43
+search after one write             408.14         16.27
+search, steady state                 4.58          4.42
+batch of 50 writes                  37.65         38.88
+search after a batch               393.05         16.67
+```
+
+The one number that moved is the one that was quadratic in use: an agent that
+writes and then reads pays 408 ms per read cycle, which is the entire point of
+a store that keeps working while the agent works.
+
+**Decision.** `BM25.add_document(doc_id, tokens)` appends to the inverted index
+in place: per-term postings, the length table, `_n`, the doc count. `_fuzzy_vocab`
+is initialised in `__init__` so the append path never has to wonder whether it
+exists. `store.add()` calls it instead of setting the dirty flag, and the
+incremental path now runs inside `batch()` too -- there the rows are already in
+memory, so rebuilding them at the end repeats work the writes had done.
+
+Three parts of a rebuild cannot be extended in place, and pretending otherwise
+would be the bug:
+
+- **`_idf` is recomputed in full, not per changed term.** `_n` changes, and every
+  idf is a function of `_n`; "recompute only the terms I touched" is arithmetic
+  about *which* terms changed, not about *how many*. Measured at 9.9 ms for
+  25,715 terms and 11.3 ms total for the stats pass -- cheap next to the 299.2 ms
+  term walk it replaces.
+- **`_avgdl` is recomputed by summing lengths, not by an incremental formula.**
+  The incremental form (`avgdl*n/(n+1) + len/(n+1)`) drifts in floating point
+  against the summation the next rebuild will do, and a drift of one ulp is
+  enough to flip a tie. This store breaks ties by insertion order precisely so
+  results do not depend on accidents; an accumulator that quietly disagrees with
+  its own recomputation would put them back.
+- **`_stats_stale` is a flag, not a computation.** The three derived tables are
+  built lazily on the next `search()`, after the early return on an empty index.
+  Inside a batch, 50 writes would otherwise do 495 ms of identical arithmetic
+  before anyone asked a question.
+
+**The 80/20 split, measured.** Rebuild decomposed on the same 2,930 rows in the
+same configuration (`rebuild_split.py`, three rounds):
+
+```
+full rebuild            376.5  385.5  397.9 ms
+SQL row fetch            27.4   27.6   31.3
+prepared statements      21.6   22.7   27.7
+index_tokens walk       299.2  324.1  330.7    (80% of the rebuild)
+idf map                   8.7    9.0   10.6
+one document insert       0.001 ms
+```
+
+So the append is not a compromise to avoid a redesign: the walk it skips *is*
+the rebuild, and the tables it defers cost 11 ms in total.
+
+**A measurement trap, recorded so it is not repeated.** A first probe run
+reported a vocabulary of 25,888 terms against the store's 25,715, and 272.2 ms
+for a walk the store does in 299.2 ms. The probe index had been built without the
+`normalize=stem_term` the store uses, so its vocabulary was a different object:
+377 terms existed only in the probe, 204 only in the store (`agents` vs `agne`).
+Any probe that compares per-term costs against the store has to replicate the
+store's index configuration, or the two numbers are not the same quantity. The
+earlier 25,888 / 272.2 / 8.8 figures are void.
+
+**`PRAGMA data_version`, checked rather than assumed.** The incremental path is
+only sound if a connection's own commit does not move `data_version`, or every
+`add()` would look like a foreign write. Verified: same-connection commits leave
+it unchanged; only another connection's commit moves it.
+
+**Second cold start found while measuring this.** The first search in a *fresh*
+process cost 426 ms even with the incremental index in place, and a profile
+pointed at `jieba.posseg` -- which looks exactly like a rebuild that should not
+be happening, and is not. `import jieba.posseg` builds its word/tag table on
+first use, after jieba's main dictionary was already loaded at store open. Three
+fresh processes: 387.9 / 405.4 / 413.0 ms for the import alone, on top of
+789.9 / 799.2 / 809.8 ms for the main dict. (cProfile reported 790 ms for that
+import and blamed `load_word_tag`'s 349,046 byte decodes; that is profiler
+accounting over a C-level loop, not the import's wall cost.) The POS filter
+cannot simply be dropped -- keep_rate falls from 0.875 to 0.325 (D-018) -- and
+moving the import to module scope would pay it in every process that imports the
+package, including ones that never search. It stays where it is, and now carries
+a comment saying so, because the next person to profile a first query will
+otherwise diagnose a rebuild.
+
+**Rejected.**
+
+- *Rebuild less often by coalescing writes (a timer, or N writes).* It converts a
+  408 ms stall per read cycle into an unbounded one. The agent writes and then
+  reads; "in a moment" is not a latency the caller can observe or bound.
+- *Rebuild only the postings for the terms that changed.* Fails as stated above:
+  every idf is a function of a changed `_n`, so the "changed terms" set is
+  everything. Only the *stats* are genuinely separable from the walk, which is
+  exactly the 11 ms that was deferred.
+- *Incremental `_avgdl`.* Float drift versus the next full recomputation; ties
+  are what make this store's ordering reproducible.
+- *Build `_stats_stale` eagerly inside `batch()`.* 495 ms of identical arithmetic
+  for 50 writes, before anyone asks a question.
+
+**Verification.** 11 tests in `tests/test_incremental_index.py`; five mutations
+all caught (`mut_incremental.py`): dropping the append, appending without bumping
+`_n`, never clearing `_stats_stale`, skipping the idf recompute, and appending a
+duplicate id. `bench.zh.e2e` unchanged at hit@1 0.9500 / hit@5 1.0000 /
+hit@10 1.0000 / MRR 0.9613, abstention 12/19; `bench.zh.missing_terms_signal`
+keep 0.875 / refuse 0.632; `bench.storage.probe` reports 13.3 ms for the
+query after a write where HEAD reports 391.8. Test suite 503 passed.
