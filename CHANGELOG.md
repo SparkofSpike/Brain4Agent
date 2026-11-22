@@ -6,6 +6,13 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-23
+
+Second minor release. Twelve decision-log entries ship here (D-043 to D-054):
+the storage probe that made the write path's cost visible for the first time,
+bitemporal windows with `as_of`, and the index work that took the rebuild after
+a write from 408.1 ms to 16.3 ms.
+
 ### Added
 
 - `b4a_supersede` exposes explicit memory corrections through MCP. Remember,
@@ -41,11 +48,60 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The index extends on a write instead of dirtying itself. A write used to make
+  the next search re-read the whole corpus: 408.1 ms at 2,930 rows, 299.2 ms of
+  it re-counting document frequencies over 25,715 terms that were already
+  counted. Per-document structures are appended; the corpus-wide idf table has
+  no subset to update, so it is still recomputed in full but deferred behind a
+  flag and paid once by the next query (9.9 ms). The first query after a write
+  answers in 16.3 ms, and fifty writes inside a batch leave the follow-up query
+  at 16.7 ms instead of 393.0 ms (D-049).
+- Linking a correction no longer costs a rebuild per link. `supersede` opened
+  with a freshness check and closed by dirtying the index, so fifty links caused
+  forty-nine whole-corpus rebuilds -- a bulk correction was quadratic in the
+  corpus size while a bulk import had always been linear. The link now patches
+  the in-memory row and defers the rebuild to the next read: 99 links on a
+  2,000-row store go from 8.90 s to 0.015 s, and `supersede` itself stops
+  tracking the corpus (5.81 / 28.49 / 91.22 ms at 200 / 1,000 / 3,000 rows,
+  now 0.20 / 0.23 / 0.25 ms) (D-046).
+- A correction patches one index entry instead of rebuilding. `BM25.set_document`
+  rewrites the postings, document frequencies, phrase pairs and length of the
+  one row whose vocabulary actually changed -- the replacement -- and
+  `unsupersede` does not touch the index at all, because clearing
+  `superseded_by` moves no tokens and visibility comes back from the chain walk
+  in `search`. The first search after a correction goes from 368.8 ms to 2.4 ms,
+  and after an undo from 375.9 ms to 2.2 ms; steady-state queries were already
+  2.1-2.2 ms on the same store, so the peak is gone rather than deferred. The
+  patch is allowed to decline -- an index with no per-document sequences cannot
+  retract phrase entries, and an already-dirty index is missing rows no
+  single-row patch can add back -- and the caller then falls back to a rebuild
+  (D-050).
+- `link()`, which adds the neighbour ids `expand_refs` follows, no longer dirties
+  the index either. `refs` is not a ranking signal, so the index owed it
+  nothing: 20 / 50 / 120 links cost 19 / 49 / 119 rebuilds, now zero, with the
+  same 19 / 49 / 119 linked ids returned (D-051).
 - `search` computes idf for the query's own terms instead of walking the whole
   vocabulary on every call: 2.08 ms to 0.01 ms per refresh on a 2,979-row copy
   (D-052).
 - The fuzzy-correction table is built on first use rather than on every write.
   A write no longer pays for a table the next read may never ask for (D-053).
+
+### Fixed
+
+- A corrected row no longer reads stale through `session()`. `_reload` and
+  `add` put the same `Memory` object in `_by_id` and `_by_session`, and five
+  in-place rewrites (both halves of `supersede`, `unsupersede`, `reinforce`,
+  `_refresh_weights`) then replaced it in `_by_id` only. Since `Memory` is
+  frozen, a corrected row is necessarily a different object; and none of those
+  paths set the dirty flag, because no row's tokens changed, so no rebuild was
+  ever queued to repair the second map. The CLI showed it as `supersede`
+  reporting the window closed and the next line printing "now ends at None".
+  Both views are patched now, through one `_patch` (D-048).
+- The transaction axis refuses a belief window that ends before it starts -- the
+  guard the validity axis already had. Two `b4a_remember` calls carrying
+  `valid_from` but no `known_from` default the belief to now, and an explicit
+  earlier `known_to` inverted the window into one that answers no `known_as_of`
+  at all, not even the instant the belief was actually held (D-054).
 
 ## [0.1.0] - 2026-11-12
 
