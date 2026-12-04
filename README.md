@@ -490,7 +490,11 @@ unambiguous.
 
 ## Status
 
-Library, CLI and MCP server are complete.
+Library, CLI and MCP server are complete for add, search, and supersede.
+
+**Library-only, no product surface:** `reinforce`, `decay`, `prune_by_weight`,
+`duplicates_of` are tested methods with **zero** occurrences in `cli.py` and
+`mcp_server.py`. An agent using b4a through MCP cannot reach them (D-055).
 
 **New:** near-duplicate detection (`duplicates_of`, SimHash; reports, does not
 merge, and is not on the search path) and weight (`reinforce`, `decay`,
@@ -526,7 +530,7 @@ LongMemEval on the store's own tokenisers (D-037), minimum-span and
 early-position re-ranks (D-042).
 
 Release history is in [CHANGELOG.md](CHANGELOG.md). The
-[decision log](docs/decisions.md) records 54 entries; the
+[decision log](docs/decisions.md) records 55 entries; the
 [research notes](docs/research.md) and [landscape analysis](docs/landscape.md)
 cover the field.
 

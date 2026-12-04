@@ -3924,3 +3924,82 @@ path), `d054_mutate_refs.py` (the red/green check above),
 `d054_guard_probe.py`, `d054_note_mutation_probe.py` -- named rather than
 pointed at, following D-053.
 
+---
+
+## D-055 Access counts are benchmark traffic, and the weight mapping cannot see one retrieval
+
+**Context.** Asked what the project still needs, the honest answer is a list of
+capabilities README marks Not built. Before choosing one, I tried to measure how
+much the existing weight machinery (`reinforce`, `decay`, `prune_by_weight`,
+enabled in D-029) would actually do on the store this machine runs, rather than
+argue from the fixtures. The first probe reported one number for all 2999 rows and
+I nearly wrote it down as usage. It was wrong twice, and both errors are worth
+keeping.
+
+**Error 1: the corpus is two corpora.** 2893 of 2999 rows carry a `session_id`
+beginning `fib:` -- they are the imported nmem history (`bench/nmem/import_to_b4a.py`).
+Only 106 rows are sessions b4a wrote itself. Measured separately:
+
+```
+group     rows   sum(accesses)   max   non-zero   ==1
+fib       2893          22069    723       1806    181
+live       106            261     11         83     20
+```
+
+The `fib` total is the tell. `bench.real.probe` defaults to `--limit 300` and
+`MemoryStore.search` credits every hit (`store.py:1364`), so one run adds at most
+300. 22069 / 300 is 73.56 -- not an integer, so this is many invocations at
+possibly different `--limit` values, not a person asking 22069 questions. A row
+with 723 accesses was retrieved as filler by leave-one-out queries, not needed
+723 times.
+
+**Error 2: the live group is not clean either.** I first treated the 106 rows as
+ground truth because 83 of them were retrieved. They are the agent's own work
+notes, but nothing records *which caller* bumped the counter, so counts from real
+recall and counts from this repository's own probes against the live store are
+indistinguishable after the fact. 261 accesses across 106 rows, max 11, 23 never
+retrieved. That is a usable signal about *this* store; it is not a ground truth
+about usefulness, and it must not be quoted as one.
+
+**The finding that matters for the mechanism.** `weight` on all 2999 rows is
+still the untouched default 0.5 -- the count has accumulated for weeks and the
+weight has never moved, because nothing calls `reinforce` (see below). Projecting
+the D-029 mapping (`weight = min(1.0, 0.5 + 0.03 * accesses)`) onto the live group:
+
+```
+floor   deleted   kept   kept%   ever-retrieved kept%   text deleted%
+0.55       43      63    59.4%                 75.9%            41.3%
+0.60       77      29    27.4%                 34.9%            75.6%
+0.65       91      15    14.2%                 18.1%            88.5%
+```
+
+At floor 0.55 the 43 deleted rows are exactly the 23 never-retrieved plus the 20
+retrieved once. One retrieval maps to 0.53, which is below 0.55, so **a memory
+used exactly once is already below the pruning floor**. That is not a data
+problem; it is the mapping and the floor disagreeing. `delta=0.03` needs five
+retrievals to cross 0.65, while any floor above 0.53 treats a single hit as
+disuse. D-030's headline -- "by weight keeps every memory that was ever
+retrieved" -- holds only because that experiment replayed nmem `frequency`
+values up to the dozens; it does not transfer to a store whose typical count is 1.
+
+**What this does not establish.** No A/B was run against real recall, because no
+record exists to compare against. `deleted_with_duplicate_text` is 0 on the live
+group and 931-940 on the imported one, so nearly a third of what weight-pruning
+would delete from the imported corpus is text that exists elsewhere in it -- the
+import duplicated heavily. That was not the question being asked and is
+recorded only so nobody mistakes the deletion count for unique knowledge lost.
+
+**The reason none of this could have been observed before.** `reinforce`, `decay`,
+`prune_by_weight` and `duplicates_of` appear **zero times** in `cli.py` and
+`mcp_server.py`. They are library methods with tests, not product capabilities.
+An agent using b4a -- which is the only supported way to use it -- cannot reach
+any of them. So "weight machinery exists" is true at the API layer and false at
+the product layer, and the second is what a user experiences.
+
+**Probes are local scratch and not committed.** `probe_fib_origin.py`,
+`_live_source_probe.py` were deleted after use; the numbers above come from
+`bench/real/weight_probe.py`, whose output is archived at
+`bench/results/weight-probe.json`. The live-store names and one sample row are
+not reproduced here: they contain account credentials archaeology and belong to
+the user, not the repository.
+
