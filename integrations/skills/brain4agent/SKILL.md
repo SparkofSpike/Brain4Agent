@@ -67,6 +67,12 @@ brain4agent --db <db> sessions
 brain4agent --db <db> forget <session_id>
 brain4agent --db <db> prune --keep 100
 
+# 权重：抬一条、侵蚀其余、删掉跌到阈值以下的
+# 最后一条默认是空跑，加 --apply 才真删；一次删过半库会被拒绝
+brain4agent --db <db> reinforce <memory_id>
+brain4agent --db <db> decay --factor 0.95
+brain4agent --db <db> prune-by-weight --floor 0.05
+
 # 批量导入 JSONL（每行一个对象，content 必填）
 brain4agent --db <db> import conversations.jsonl
 ```
@@ -103,7 +109,7 @@ brain4agent --db <db> import conversations.jsonl
 
 ## 供 agent 直接调用（MCP）
 
-不需要 CLI 时可以配成 MCP server，一共七个工具：
+不需要 CLI 时可以配成 MCP server，一共九个工具：
 
 - `b4a_remember` —— 存一轮对话，返回 session id；`valid_from` / `known_from`
   分别是「何时为真」与「何时得知」。
@@ -115,6 +121,16 @@ brain4agent --db <db> import conversations.jsonl
   事实比记录更早改变时显式指定。
 - `b4a_unsupersede` —— 撤销那条替代链接。
 - `b4a_stats` —— 轮/会话/词计数，用来确认连的是哪个文件。
+- `b4a_reinforce` —— 抬一条记忆的权重（一步 +0.03），只收 `memory_id`。
+  server 环境里设 `BRAIN4AGENT_REINFORCE=1` 时，检索自己会调它 —— 权重
+  才会跟着「实际被用过的记忆」变化，而不是永远停在 0.5。
+- `b4a_forget_decayed` —— 按 `factor`（默认 0.95）乘一遍权重，跳过检索
+  返回过的记忆，然后数一数或删掉跌到 `floor` 以下的。**不加 `apply: true`
+  就是空跑**，只报告会删几条。三道守卫的存在理由是：默认 0.5 的权重按 0.95
+  叠下去，第 45 次正好跌到 0.05 —— 44 次删 0 条，45 次删光整个库（D-055）。
+  所以一次删超过 `max_fraction`（0.5）就拒绝（CLI 用 `--force` 才是故意
+  绕过），且库不足 10 条时守卫停用，免得「只有 1 条」被判成删了 100%。
+  这是权重侵蚀式的遗忘，不是归并：不合并、不摘要（D-056）。
 
 ```json
 {"mcpServers": {"brain4agent": {

@@ -106,6 +106,20 @@ imported 4 turns across 2 sessions
 {"session_id": "s1", "role": "assistant", "content": "根因在 keywords.py 第 443 行"}
 ```
 
+遗忘按证据做，不按年龄做，而且不带 `--apply` 就只报数：
+
+```bash
+$ brain4agent decay                      # 一次衰减；被检索返回过的记忆会跳过
+$ brain4agent prune-by-weight            # 只报数，不删
+would remove 12 memories below weight 0.05
+(dry run -- pass --apply to delete)
+$ brain4agent prune-by-weight --apply    # 真删
+removed 12 memories below weight 0.05
+```
+
+一次要删超过半个库时，`prune-by-weight` 不删而是报错退出 —— 那只说明阈值设错了，
+不代表半库记忆都没用。`--force` 才是确认。
+
 ### MCP server
 
 ```json
@@ -116,7 +130,7 @@ imported 4 turns across 2 sessions
 }}}
 ```
 
-七个工具：
+九个工具：
 
 | 工具 | 用途 |
 |---|---|
@@ -127,6 +141,12 @@ imported 4 turns across 2 sessions
 | `b4a_ask` | 检索并一步作答；需要模型，没配置时会明说 |
 | `b4a_session` | 按顺序读完整会话 |
 | `b4a_stats` | 计数 |
+| `b4a_reinforce` | 提高一条记忆的权重；开了 `BRAIN4AGENT_REINFORCE=1` 后检索会自己调它 |
+| `b4a_forget_decayed` | 先衰减，再统计或删除低于阈值的记忆；**不带 `apply` 就是空跑** |
+
+`b4a_forget_decayed` 拒绝一次删掉超过半个库，`decay` 会跳过被检索返回过的记忆 ——
+这两道守卫都是因为均匀衰减在默认参数下「45 次删光、44 次一条不删」（D-055、D-056）。
+带 `apply: true` 才真删，默认只报数。
 
 要更正一条事实，先用 `b4a_remember` 存下替代内容，再带 `old_id` 和
 `new_id` 调用 `b4a_supersede`。记忆 ID 由 `b4a_remember` 返回，在检索证据里
@@ -410,7 +430,7 @@ hit@10 已经饱和；只有 hit@1 和 MRR 有区分度。
 | 冲突消解 | **已实现。** `supersede(old, new)`；被替代的记忆不再出现。PrecisionMemBench 替代类别：3/3。 |
 | 写入侧去重 / 模式抽取 | **未实现。** 抽取功能存在（`remember()`），**默认关闭**（D-023）。 |
 | 多检索器融合 | **未实现。** 只有一个检索器：BM25。 |
-| 遗忘 / 归并 | **粗糙。** `prune(keep_sessions=N)` 是按新近程度控制体积；`decay` 和 `prune_by_weight` 加了权重信号。要把噪声语料救回来，得删掉 95%（D-022）。 |
+| 遗忘 / 归并 | **部分实现。** `prune(keep_sessions=N)` 按新近程度控制体积。`decay` 和 `prune_by_weight` 在 CLI（`decay`、`prune-by-weight`）和 MCP（`b4a_forget_decayed`）上都有，且都带守卫：`decay` 跳过被检索返回过的记忆，裁剪拒绝一次删掉超过半个库，所以 D-055 实测的「45 次删光」不会再发生。**默认空跑**，要 `--apply` / `apply: true` 才真删。归并仍然没有：没有任何东西做合并或摘要。要把噪声语料救回来，得删掉 95%（D-022）。 |
 | 跨会话聚合 | **未实现。** |
 | 主动召回 | **部分实现。** `recall-context` 供客户端 hook 使用；没有调度器。 |
 | 多模态 | **未实现。** |
@@ -419,10 +439,20 @@ hit@10 已经饱和；只有 hit@1 和 MRR 有区分度。
 
 ## 状态
 
-库、CLI 和 MCP server 已经完成。
+库、CLI 和 MCP server 已经完成增、搜、替代和按权重遗忘。
+
+**已上产品接口：** `reinforce`、`decay`、`prune_by_weight` 现在可通过 CLI
+`reinforce` / `decay` / `prune-by-weight` 与 MCP `b4a_reinforce` /
+`b4a_forget_decayed` 调用。删那一步默认只空跑，要 `--apply` 才执行；裁剪拒绝
+一次删过半库；`decay` 跳过被检索返回过的记忆 —— 这三道守卫就是为了不让
+实测过的「45 次删光」发生（D-055、D-056）。
+
+**仍然只在库里：** `duplicates_of` 在 `cli.py` 和 `mcp_server.py` 里出现 **0** 次。
+它只报告近重复、从不合并，所以没有工具（D-028、D-055）。
 
 **新增：** 近重复检测（`duplicates_of`，SimHash；只报告不合并，
-不放在检索路径上）和 weight（`reinforce`、`decay`、`prune_by_weight`）。
+不放在检索路径上）和带守卫的权重信号（`reinforce`、`decay`、`prune_by_weight`，
+现在 CLI 和 MCP 都能用）。
 检索侧会从查询里去掉疑问词，把会话最好的三轮折叠成一个分数，并对一个
 语料里从未出现过的英文词做一次编辑距离的模糊匹配（D-037、D-038）。英文查询
 还会去掉停用词、折叠词形、奖励词邻接（D-041）——LoCoMo hit@1 0.6310 →
@@ -441,7 +471,7 @@ hit@10 已经饱和；只有 hit@1 和 MRR 有区分度。
 那一刻不成立、或者那时还没被相信——正是 D-018 用 27 次假拒答分开的那种区别。
 
 **未实现：** 跨会话综合、多模态、`kind` 的 schema、多检索器融合、
-召回调度器、按时间衰减的遗忘、跨 `refs` 的查询时遍历。
+召回调度器、跨 `refs` 的查询时遍历。
 
 **测过并否决：** 查询时图遍历（D-024）、写入时抽取（D-023）、把 LoCoMo 会话
 切块检索（D-037）、用 store 自己的分词器跑 LongMemEval（D-037）、最小跨度与

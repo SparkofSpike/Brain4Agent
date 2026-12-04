@@ -84,7 +84,7 @@ Add this to the client's MCP configuration and restart it:
 database per project, and use the same path for the whole task — a memory
 written to one file is invisible from another.
 
-Seven tools:
+Nine tools:
 
 - **`b4a_remember`** — store one turn; returns a session id. Pass `session_id`
   to append to an existing conversation. Store raw text by default:
@@ -117,6 +117,21 @@ Seven tools:
   vocabulary the replacement inherited, which is a one-way merge.
 - **`b4a_stats`** — turn/session/term counts. Cheap way to check the file is the
   one you think it is.
+- **`b4a_reinforce`** — raise one memory's weight by one step (0.03), given
+  `memory_id`; the tool takes no other parameter. Library callers can pass a
+  different `delta`. With `BRAIN4AGENT_REINFORCE=1` in the server's
+  environment, recall does this itself for the turn it returned, so weight
+  tracks what actually got used instead of staying at the default 0.5 forever.
+- **`b4a_forget_decayed`** — multiply weights by `factor` (default 0.95), skip
+  what search returned, then count or delete what fell below `floor`.
+  **Dry run unless `apply: true`**; it reports how many would go. Three guards
+  exist because the honest default wipes a store: a uniform decay of 0.5 at
+  factor 0.95 drops below 0.05 exactly at run 45, so 44 runs delete nothing and
+  45 delete everything. So the prune refuses to remove more than
+  `max_fraction` (0.5) of the store in one call — the CLI's `--force` overrides
+  that deliberately — and the guard is disabled under 10 rows so a one-memory
+  store is not "100%". This is forgetting as weight erosion, not consolidation;
+  nothing is merged or summarized (D-055, D-056).
 
 ### Skill (no client restart)
 
@@ -210,8 +225,12 @@ These are measured limits, not disclaimers. Plan around them.
   name.
 - **No cross-session synthesis.** There is no aggregation, no recap, no "what
   did we do last week". Retrieve sessions and read them.
-- **No forgetting policy.** `prune --keep N` is recency-based size control, not
-  consolidation. Old memories do not fade on their own.
+- **Forgetting exists, but only as guarded weight erosion.** `decay` and
+  `prune-by-weight` (CLI, plus `b4a_forget_decayed` over MCP) lower weights and
+  remove the ones that fell below a floor. Both delete nothing by default: you
+  pass `--apply`. `decay` skips the memories search returned, and the prune
+  refuses to remove over half the store in one call. Nothing is merged or
+  summarized. `prune --keep N` remains recency-based size control.
 - **No graph beyond one hop.** `refs` links memories, and the link is not
   traversed at query time. A chain of "A caused B caused C" is not followable
   in one search (D-024).
@@ -249,6 +268,12 @@ brain4agent --db brain.db stats
 brain4agent --db brain.db sessions
 brain4agent --db brain.db forget <session_id>
 brain4agent --db brain.db prune --keep 100
+
+# weight: raise one memory, erode the rest, then remove what fell below a floor
+# The last command is a dry run; add --apply to delete.
+brain4agent --db brain.db reinforce <memory_id>
+brain4agent --db brain.db decay --factor 0.95
+brain4agent --db brain.db prune-by-weight --floor 0.05
 
 # bulk import, one JSON object per line, `content` required
 brain4agent --db brain.db import conversations.jsonl

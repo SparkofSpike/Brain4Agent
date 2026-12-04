@@ -6,6 +6,17 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `decay` and `prune-by-weight` (CLI) and `b4a_forget_decayed` / `b4a_reinforce`
+  (MCP) put weight-based forgetting on the product surface for the first time.
+  Deletion is a dry run without `--apply`, `decay` skips memories a search
+  returned, and the prune refuses to remove over half the store in one call
+  (D-056).
+- `reinforce` also runs on the retrieval path when `BRAIN4AGENT_REINFORCE=1`,
+  so weight can follow what was actually used. Off by default: the published
+  benchmark numbers were all measured with it off.
+
 ## [0.2.0] - 2026-11-23
 
 Second minor release. Twelve decision-log entries ship here (D-043 to D-054):

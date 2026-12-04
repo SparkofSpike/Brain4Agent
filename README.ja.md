@@ -106,6 +106,21 @@ imported 4 turns across 2 sessions
 {"session_id": "s1", "role": "assistant", "content": "根因在 keywords.py 第 443 行"}
 ```
 
+忘却は年齢ではなく証拠で決まり、明示するまでは空振りである:
+
+```bash
+$ brain4agent decay                      # 1 回分。検索が返した行は飛ばす
+$ brain4agent prune-by-weight            # 件数を報告し、何も削除しない
+would remove 12 memories below weight 0.05
+(dry run -- pass --apply to delete)
+$ brain4agent prune-by-weight --apply    # 実際に削除
+removed 12 memories below weight 0.05
+```
+
+1 回でストアの半分を超える削除になるとき、`prune-by-weight` は削除せず
+非ゼロで終了する —— それはしきい値が間違っているという意味で、記憶の半分が
+無価値だという意味ではない。`--force` がその承認である。
+
 ### MCP サーバー
 
 ```json
@@ -116,7 +131,7 @@ imported 4 turns across 2 sessions
 }}}
 ```
 
-ツールは七つ:
+ツールは九つ:
 
 | ツール | 用途 |
 |---|---|
@@ -127,6 +142,13 @@ imported 4 turns across 2 sessions
 | `b4a_ask` | 検索と回答を一度に。モデルが必要で、未設定ならそう言う |
 | `b4a_session` | セッション全体を順に読む |
 | `b4a_stats` | 件数 |
+| `b4a_reinforce` | 1 件の重みを上げる。`BRAIN4AGENT_REINFORCE=1` なら検索が自分で呼ぶ |
+| `b4a_forget_decayed` | 減衰させ、しきい値未満の件数を数えるか削除する。**`apply` 無しは空振り** |
+
+`b4a_forget_decayed` は 1 回でストアの半分を超える削除を拒否し、`decay` は
+検索が返した記憶を飛ばす。どちらも、既定値での均一な減衰が「45 回で全消し、
+44 回で 0 件」だった実測（D-055、D-056）へのガードである。実際に消すには
+`apply: true` が要る。既定は件数を報告するだけ。
 
 事実を修正するには、まず `b4a_remember` で置き換える内容を保存し、
 `old_id` と `new_id` を添えて `b4a_supersede` を呼ぶ。記憶 ID は
@@ -397,7 +419,7 @@ LoCoMo の数値とは比較できない。
 | 衝突解決 | **実装済み。** `supersede(old, new)`。置き換えられた記憶は浮かび上がらない。PrecisionMemBench の supersession カテゴリ: 3/3。 |
 | 書き込み経路の重複排除・パターン抽出 | **未実装。** 抽出（`remember()`）は存在するが**既定で無効**（D-023）。 |
 | 複数検索器の統合 | **未実装。** 検索器は一つ。BM25。 |
-| 忘却・統合 | **粗い。** `prune(keep_sessions=N)` は新近性によるサイズ制御。`decay` と `prune_by_weight` が重みのシグナルを足す。ノイズの多いコーパスの回復には 95% の削除が要る（D-022）。 |
+| 忘却・統合 | **部分的。** `prune(keep_sessions=N)` は新近性によるサイズ制御。`decay` と `prune_by_weight` は CLI（`decay`、`prune-by-weight`）と MCP（`b4a_forget_decayed`）から使え、どちらにもガードがある。`decay` は検索が返した記憶を飛ばし、剪定は一度でストアの半分を超える削除を拒否する。これで D-055 で実測した「45 回で全消し」は起きない。**既定は空振り**で、`--apply` / `apply: true` が要る。統合はまだない。何もマージせず、要約もしない（D-022）。 |
 | セッション横断の集約 | **未実装。** |
 | 能動的リコール | **部分的。** クライアント側フック用の `recall-context`。スケジューラはない。 |
 | マルチモーダル | **未実装。** |
@@ -406,10 +428,20 @@ LoCoMo の数値とは比較できない。
 
 ## 現状
 
-ライブラリ、CLI、MCP サーバーは完成している。
+ライブラリ、CLI、MCP サーバーは追加・検索・置き換え・重みによる忘却まで完成している。
+
+**製品のインターフェースに出た:** `reinforce`、`decay`、`prune_by_weight` は CLI の
+`reinforce` / `decay` / `prune-by-weight` と MCP の `b4a_reinforce` /
+`b4a_forget_decayed` から使える。削除は既定で空振りし、`--apply` が要る。
+剪定は一度で半分を超える削除を拒否し、`decay` は検索が返した記憶を飛ばす。
+この三つのガードが、実測した「45 回で全消し」を起こさせない（D-055、D-056）。
+
+**まだライブラリのみ:** `duplicates_of` は `cli.py` と `mcp_server.py` に **0** 回。
+近似重複を報告するだけでマージしないので、ツールを持たない（D-028、D-055）。
 
 **追加済み:** 近似重複の検出（`duplicates_of`、SimHash。報告のみでマージせず、
-検索経路には載らない）と weight（`reinforce`、`decay`、`prune_by_weight`）。
+検索経路には載らない）と、ガード付きの重みシグナル（`reinforce`、`decay`、
+`prune_by_weight`。いまは CLI と MCP の両方から使える）。
 検索側はクエリから疑問詞を落とし、セッションの上位 3 ターンを一つのスコアに
 畳み、コーパスに存在しない英語の語を一編集距離で照合する（D-037、D-038）。
 英語のクエリではさらにストップワードを除き、語形を畳み、語の隣接を評価する
@@ -432,8 +464,7 @@ LoCoMo の数値とは比較できない。
 誤った拒否を分けるのに費やしたのと同じ区別である。
 
 **未実装:** セッション横断の合成、マルチモーダル、`kind` のスキーマ、
-複数検索器の統合、リコールのスケジューラ、時間減衰による忘却、
-`refs` をまたぐクエリ時の走査。
+複数検索器の統合、リコールのスケジューラ、`refs` をまたぐクエリ時の走査。
 
 **測定して却下:** クエリ時のグラフ走査（D-024）、書き込み時の抽出（D-023）、
 LoCoMo セッションのチャンク化（D-037）、LongMemEval をストア自身の

@@ -107,6 +107,21 @@ imported 4 turns across 2 sessions
 {"session_id": "s1", "role": "assistant", "content": "根因在 keywords.py 第 443 行"}
 ```
 
+망각은 나이가 아니라 사용 여부로 결정되고, `--apply`를 줄 때까지는 빈 실행이다:
+
+```bash
+$ brain4agent decay                      # 1회분. 검색이 반환한 행은 건넌다
+$ brain4agent prune-by-weight            # 개수를 보고하고, 아무것도 지우지 않는다
+would remove 12 memories below weight 0.05
+(dry run -- pass --apply to delete)
+$ brain4agent prune-by-weight --apply    # 실제로 삭제
+removed 12 memories below weight 0.05
+```
+
+한 번에 저장소 절반 넘게 지우게 되면 `prune-by-weight`는 지우지 않고 비정상
+종료한다 —— 그건 임계값이 틀렸다는 뜻이지, 기억의 절반이 무가치하다는 뜻이
+아니다. `--force`가 그에 대한 승인이다.
+
 ### MCP 서버
 
 ```json
@@ -117,7 +132,7 @@ imported 4 turns across 2 sessions
 }}}
 ```
 
-도구는 일곱 개:
+도구는 아홉 개:
 
 | 도구 | 용도 |
 |---|---|
@@ -128,6 +143,13 @@ imported 4 turns across 2 sessions
 | `b4a_ask` | 검색과 답변을 한 번에. 모델이 필요하며 없으면 그렇다고 말한다 |
 | `b4a_session` | 세션 전체를 순서대로 읽기 |
 | `b4a_stats` | 개수 |
+| `b4a_reinforce` | 기억 하나의 가중치를 올린다. `BRAIN4AGENT_REINFORCE=1`이면 검색이 스스로 호출한다 |
+| `b4a_forget_decayed` | 감쇠 후 임계값 미만을 세거나 삭제한다. **`apply` 없이는 빈 실행** |
+
+`b4a_forget_decayed`는 한 번에 저장소 절반 넘게 지우는 걸 거부하고, `decay`는
+검색이 반환한 기억을 건넌다. 둘 다 기본값에서 균일 감쇠가 "45회면 전부 삭제,
+44회면 0건"이던 실측(D-055, D-056)에 대한 보호책이다. 실제로 지우려면
+`apply: true`가 필요하고, 기본값은 개수만 보고한다.
 
 사실을 정정하려면 먼저 `b4a_remember`로 대체할 내용을 저장하고,
 `old_id`와 `new_id`를 붙여 `b4a_supersede`를 호출한다. 기억 ID는
@@ -397,7 +419,7 @@ MRR     0.7921
 | 충돌 해결 | **구현됨.** `supersede(old, new)`. 대체된 기억은 더 이상 나타나지 않는다. PrecisionMemBench 대체 카테고리: 3/3. |
 | 쓰기 경로 중복 제거 / 패턴 추출 | **미구현.** 추출(`remember()`)은 존재하지만 **기본값은 꺼짐**(D-023). |
 | 다중 검색기 융합 | **미구현.** 검색기는 하나. BM25. |
-| 망각 / 통합 | **조악함.** `prune(keep_sessions=N)`은 최신성 기반 크기 제어. `decay`와 `prune_by_weight`가 가중치 신호를 더한다. 잡음 많은 코퍼스를 되살리려면 95%를 삭제해야 한다(D-022). |
+| 망각 / 통합 | **부분적.** `prune(keep_sessions=N)`은 최신성 기반 크기 제어. `decay`와 `prune_by_weight`는 CLI(`decay`, `prune-by-weight`)와 MCP(`b4a_forget_decayed`)에서 모두 쓸 수 있고, 둘 다 보호책이 있다. `decay`는 검색이 반환한 기억을 건너고, 프루닝은 한 번에 저장소 절반 넘게 지우는 걸 거부한다. D-055의 실측인 "45회면 전부 삭제"는 이제 일어나지 않는다. **기본은 빈 실행**이며 `--apply` / `apply: true`가 필요하다. 통합은 아직 없다. 아무것도 병합하거나 요약하지 않는다(D-022). |
 | 세션 간 집계 | **미구현.** |
 | 능동적 리콜 | **부분적.** 클라이언트 측 훅용 `recall-context`. 스케줄러는 없다. |
 | 멀티모달 | **미구현.** |
@@ -406,10 +428,20 @@ MRR     0.7921
 
 ## 현황
 
-라이브러리, CLI, MCP 서버는 완성되어 있다.
+라이브러리, CLI, MCP 서버는 추가, 검색, 대체, 가중치 기반 망각까지 완성되어 있다.
+
+**제품 표면에 올라옴:** `reinforce`, `decay`, `prune_by_weight`는 CLI의
+`reinforce` / `decay` / `prune-by-weight`와 MCP의 `b4a_reinforce` /
+`b4a_forget_decayed`로 쓸 수 있다. 삭제는 기본값이 빈 실행이고 `--apply`가 필요하다.
+프루닝은 한 번에 절반 넘게 지우는 걸 거부하고, `decay`는 검색이 반환한 기억을 건너뛴다.
+이 세 보호책이 실측한 "45회 전부 삭제"를 막는다(D-055, D-056).
+
+**아직 라이브러리에만:** `duplicates_of`는 `cli.py`와 `mcp_server.py`에 **0**회.
+근사 중복을 보고만 하고 병합하지 않으므로 도구가 없다(D-028, D-055).
 
 **추가됨:** 근사 중복 탐지(`duplicates_of`, SimHash. 보고만 하고 병합하지 않으며
-검색 경로에 올라가지 않는다)와 weight(`reinforce`, `decay`, `prune_by_weight`).
+검색 경로에 올라가지 않는다)와 보호책이 달린 가중치 신호(`reinforce`, `decay`,
+`prune_by_weight`. 이제 CLI와 MCP 양쪽에서 쓸 수 있다).
 검색은 질의에서 의문사를 제거하고, 세션의 상위 3턴을 하나의 점수로 접으며,
 코퍼스에 없는 영어 단어를 한 편집 거리로 대조한다(D-037, D-038).
 영어 질의는 추가로 불용어를 제거하고 어형을 접고 단어 인접을 보상한다
@@ -430,7 +462,7 @@ PrecisionMemBench, LongMemEval, 실제 스토어의 키워드 질의는 모두 �
 않았는지. D-018이 27건의 잘못된 거부를 가르는 데 쓴 것과 같은 구분이다.
 
 **미구현:** 세션 간 합성, 멀티모달, `kind`의 스키마, 다중 검색기 융합,
-리콜 스케줄러, 시간 감쇠 망각, `refs`를 넘는 질의 시점 순회.
+리콜 스케줄러, `refs`를 넘는 질의 시점 순회.
 
 **측정 후 기각:** 질의 시점 그래프 순회(D-024), 쓰기 시점 추출(D-023),
 LoCoMo 세션 청킹(D-037), LongMemEval을 스토어 자체 토크나이저로 실행하는 것

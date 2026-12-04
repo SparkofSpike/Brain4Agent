@@ -112,6 +112,22 @@ imported 4 turns across 2 sessions
 {"session_id": "s1", "role": "assistant", "content": "根因在 keywords.py 第 443 行"}
 ```
 
+Forgetting is by evidence, not by age, and it is a dry run until you say
+otherwise:
+
+```bash
+$ brain4agent decay                      # one pass; rows a search returned are skipped
+$ brain4agent prune-by-weight            # reports the count, deletes nothing
+would remove 12 memories below weight 0.05
+(dry run -- pass --apply to delete)
+$ brain4agent prune-by-weight --apply    # actually delete
+removed 12 memories below weight 0.05
+```
+
+`prune-by-weight` exits non-zero instead of deleting when one call would take
+more than half the store -- that combination means the floor is wrong, not that
+half the memories are worthless. `--force` is the acknowledgement.
+
 ### MCP server
 
 ```json
@@ -122,7 +138,7 @@ imported 4 turns across 2 sessions
 }}}
 ```
 
-Seven tools:
+Nine tools:
 
 | Tool | Purpose |
 |---|---|
@@ -133,6 +149,14 @@ Seven tools:
 | `b4a_ask` | Retrieve and answer in one step; needs a model, and says so when none is configured |
 | `b4a_session` | Read a whole session in order |
 | `b4a_stats` | Counts |
+| `b4a_reinforce` | Raise one memory's weight; retrieval does this itself when `BRAIN4AGENT_REINFORCE=1` |
+| `b4a_forget_decayed` | Decay, then count or delete rows below a floor; **dry run unless `apply` is true** |
+
+`b4a_forget_decayed` refuses to delete more than half the store in one call, and
+`decay` skips any memory a search has returned -- both guards exist because
+uniform decay at the shipped defaults used to delete every row at 45 passes and
+none at 44 (D-055, D-056). Pass `apply: true` to delete; the default reports
+what would go.
 
 To correct a fact, store its replacement with `b4a_remember`, then call
 `b4a_supersede` with `old_id` and `new_id`. Memory IDs are returned by
@@ -481,7 +505,7 @@ unambiguous.
 | Conflict resolution | **Built.** `supersede(old, new)`; the replaced memory stops surfacing. PrecisionMemBench supersession category: 3/3. |
 | Write-path deduplication / pattern extraction | **Not built.** Extraction exists (`remember()`) and is **off by default** (D-023). Near-duplicates are reported by `duplicates_of`, never merged (D-028), and `duplicates_of` itself has no CLI or MCP surface (D-055). |
 | Multi-retriever fusion | **Not built.** One retriever: BM25. |
-| Forgetting / consolidation | **Crude.** `prune(keep_sessions=N)` is recency-based size control and is on the CLI. `decay` and `prune_by_weight` are library-only (D-055): a weight signal exists but nothing in the product can invoke it. Recovering a noisy corpus needs deleting 95% of it (D-022). |
+| Forgetting / consolidation | **Partial.** `prune(keep_sessions=N)` is recency-based size control. `decay` and `prune_by_weight` are on the CLI (`decay`, `prune-by-weight`) and in MCP (`b4a_forget_decayed`), both guarded: `decay` skips memories a search has returned, and pruning refuses to delete more than half the store unless told to, so the 45-pass wipe D-055 measured cannot happen. **Dry run by default** -- `--apply`/`apply: true` is required to delete. Consolidation is still absent: nothing merges or summarises. Recovering a noisy corpus needs deleting 95% of it (D-022). |
 | Cross-session aggregation | **Not built.** |
 | Proactive recall | **Partial.** `recall-context` for client-side hooks; no scheduler. |
 | Multimodal | **Not built.** |
@@ -490,15 +514,24 @@ unambiguous.
 
 ## Status
 
-Library, CLI and MCP server are complete for add, search, and supersede.
+Library, CLI and MCP server are complete for add, search, supersede, and
+forget-by-weight.
 
-**Library-only, no product surface:** `reinforce`, `decay`, `prune_by_weight`,
-`duplicates_of` are tested methods with **zero** occurrences in `cli.py` and
-`mcp_server.py`. An agent using b4a through MCP cannot reach them (D-055).
+**Now on the product surface:** `reinforce`, `decay` and `prune_by_weight` are
+reachable as CLI `reinforce` / `decay` / `prune-by-weight` and as MCP
+`b4a_reinforce` / `b4a_forget_decayed`. The destructive step is a dry run unless
+`--apply` is passed, pruning refuses to delete more than half the store in one
+call, and decay skips memories a search has returned -- the guards that keep
+the measured 45-pass wipe from happening (D-055, D-056).
+
+**Still library-only:** `duplicates_of` has **zero** occurrences in `cli.py`
+and `mcp_server.py`. It reports near-duplicates and never merges, so it has no
+tool (D-028, D-055).
 
 **New:** near-duplicate detection (`duplicates_of`, SimHash; reports, does not
-merge, and is not on the search path) and weight (`reinforce`, `decay`,
-`prune_by_weight`). Retrieval drops question words from the query side, folds a
+merge, and is not on the search path) and a guarded weight signal (`reinforce`,
+`decay`, `prune_by_weight`, now on both CLI and MCP). Retrieval drops question
+words from the query side, folds a
 session's best three turns into one score, and matches an unknown English word
 one edit away from a corpus word (D-037, D-038). English queries also drop
 stopwords, fold inflections, and reward word adjacency (D-041) — LoCoMo hit@1
@@ -521,8 +554,7 @@ not true then, or not yet believed — the same split D-018 spent 27 false
 refusals separating.
 
 **Not built:** cross-session synthesis, multimodal, schema on `kind`,
-multi-retriever fusion, a recall scheduler, time-decayed forgetting,
-query-time traversal across `refs`.
+multi-retriever fusion, a recall scheduler, query-time traversal across `refs`.
 
 **Measured and rejected:** query-time graph traversal (D-024), write-time
 extraction (D-023), chunking LoCoMo sessions for retrieval (D-037), running
