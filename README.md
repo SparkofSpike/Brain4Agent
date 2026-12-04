@@ -479,9 +479,9 @@ unambiguous.
 | Structured memory (typed facts, preferences, entities) | **Partial.** `kind` is a free-form label, `tags` are scopes, `refs` are links. No schema, no validation. |
 | Temporal / graph memory (validity windows, relation evolution) | **Partial.** Facts are bitemporal: a half-open `[valid_from, valid_to)` axis for when something was true and a half-open `[known_from, known_to)` axis for when this store believed it, queried by `as_of` and `known_as_of` and composable (D-047, D-054); `supersede` closes the validity window at the replacement's start and the belief at the replacement's `known_from`. What is missing is the graph: one-hop `refs` (4/4 on PrecisionMemBench), no relation evolution across hops and no query-time traversal (D-024). |
 | Conflict resolution | **Built.** `supersede(old, new)`; the replaced memory stops surfacing. PrecisionMemBench supersession category: 3/3. |
-| Write-path deduplication / pattern extraction | **Not built.** Extraction exists (`remember()`) and is **off by default** (D-023). Near-duplicates are reported by `duplicates_of`, never merged (D-028). |
+| Write-path deduplication / pattern extraction | **Not built.** Extraction exists (`remember()`) and is **off by default** (D-023). Near-duplicates are reported by `duplicates_of`, never merged (D-028), and `duplicates_of` itself has no CLI or MCP surface (D-055). |
 | Multi-retriever fusion | **Not built.** One retriever: BM25. |
-| Forgetting / consolidation | **Crude.** `prune(keep_sessions=N)` is recency-based size control; `decay` and `prune_by_weight` add a weight signal. Recovering a noisy corpus needs deleting 95% of it (D-022). |
+| Forgetting / consolidation | **Crude.** `prune(keep_sessions=N)` is recency-based size control and is on the CLI. `decay` and `prune_by_weight` are library-only (D-055): a weight signal exists but nothing in the product can invoke it. Recovering a noisy corpus needs deleting 95% of it (D-022). |
 | Cross-session aggregation | **Not built.** |
 | Proactive recall | **Partial.** `recall-context` for client-side hooks; no scheduler. |
 | Multimodal | **Not built.** |

@@ -153,5 +153,14 @@
    }
   }
  },
- "note": "fib access counts are benchmark traffic, not usage: bench.real.probe queries the store and search() credits every hit (store.py:1364); the 22069 total is not a whole multiple of a 300-query run, so it is multiple invocations rather than one. live counts are the agent's own notes, unseparable from probe runs against the live store."
+ "note": "fib access counts are benchmark traffic, not usage: bench.real.probe queries the store and search() credits every hit (store.py:1364); the 22069 total is not a whole multiple of a 300-query run, so it is multiple invocations rather than one. live counts are the agent's own notes, unseparable from probe runs against the live store.",
+ "decay_to_default_prune_floor": {
+  "never_retrieved_first_deleted_at_decay_run": 45,
+  "once_retrieved_first_deleted_at_decay_run": 47,
+  "decay_runs_where_the_distinction_holds": [
+   45,
+   46
+  ],
+  "note": "the only runs where weight-based pruning deletes what was never used and keeps what was used are bounded by these integers; the method is not usable outside them without changing factor or floor"
+ }
 }

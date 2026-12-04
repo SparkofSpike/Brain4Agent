@@ -3975,12 +3975,58 @@ floor   deleted   kept   kept%   ever-retrieved kept%   text deleted%
 
 At floor 0.55 the 43 deleted rows are exactly the 23 never-retrieved plus the 20
 retrieved once. One retrieval maps to 0.53, which is below 0.55, so **a memory
-used exactly once is already below the pruning floor**. That is not a data
-problem; it is the mapping and the floor disagreeing. `delta=0.03` needs five
-retrievals to cross 0.65, while any floor above 0.53 treats a single hit as
-disuse. D-030's headline -- "by weight keeps every memory that was ever
-retrieved" -- holds only because that experiment replayed nmem `frequency`
-values up to the dozens; it does not transfer to a store whose typical count is 1.
+used exactly once is below that floor**. That is not a data problem; it is a
+mapping and a floor disagreeing. `delta=0.03` needs five retrievals to cross
+0.65, while any floor above 0.53 treats a single hit as disuse.
+
+**The same 0.53 is read as "promoted" by search.** `_blend_weights` treats 0.5
+as neutral and scales a hit by `1.0 + weight_blend * (weight / 0.5 - 1.0)`, so
+0.53 is a *boost* there and a *candidate for deletion* at floor 0.55. One number,
+two opposite readings, and nothing in the code reconciles them. That is a
+parameter problem worth fixing before either surface is exposed, not something
+to ship and document.
+
+**The shipped defaults look more forgiving and behave worse.** `prune_by_weight`
+defaults to `floor=0.05` and `decay` to `factor=0.95`. Measured on 150 rows at
+0.5 (never retrieved) plus 150 reinforced once to 0.53, then `decay(factor=0.95)`
+n times and a dry-run at the default floor:
+
+```
+decay runs   never-retrieved w   once-retrieved w   deleted never   deleted once
+    0              0.5               0.53             0/150           0/150
+    5            0.3869             0.4101            0/150           0/150
+   44            0.0523             0.0555            0/150           0/150
+   45            0.0497             0.0527          150/150           0/150
+   46            0.0472             0.0501          150/150           0/150
+   47            0.0449             0.0476          150/150         150/150
+   50            0.0385             0.0408          150/150         150/150
+```
+
+(The 47 row is the arithmetic `0.53 * 0.95**47 = 0.047565`; the table was
+cross-checked against `MemoryStore.decay` itself, which produced the same value
+to SQLite's full float precision.)
+
+So the distinction the method exists for -- forget what was never used, keep
+what was -- does work, and it works for exactly two decay runs: 45 and 46.
+Before 45 nothing is deleted; from 47 everything is, retrieved or not. The whole
+useful life of weight-based pruning at defaults is two decay calls wide, and
+reinforcing once buys a memory exactly two extra passes.
+
+And that window is empty on the live store: `stored_weight` is 0.5 on all 2999
+rows because `reinforce` has never run, so no row is ever in the right-hand
+column. There, 45 decay calls followed by the default prune deletes everything
+and 44 deletes nothing -- the two positions of a footgun with no setting in
+between.
+
+This does not make the machinery wrong, it makes it incomplete: `weight` only
+means anything if `reinforce` runs on the retrieval path, and today nothing calls
+it. Wiring `decay`/`prune_by_weight` to a CLI without also wiring `reinforce`
+would ship the position that deletes the store.
+
+D-030's headline, "by weight keeps every memory that was ever retrieved", holds
+only because that experiment replayed nmem `frequency` values up to the dozens;
+it does not transfer to a store whose typical count is 1 and whose weight is
+never updated.
 
 **What this does not establish.** No A/B was run against real recall, because no
 record exists to compare against. `deleted_with_duplicate_text` is 0 on the live

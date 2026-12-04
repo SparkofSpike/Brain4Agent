@@ -43,6 +43,13 @@ at a time, and the 22069 total is that loop's own footprint.
 Run on a copy. This probe never calls `search`, so even a copy is precaution.
 
     python -m bench.real.weight_probe --db <copy of a store>
+
+It also reports what `decay` plus a default-floor prune would do, because the
+library defaults (`decay(factor=0.95)`, `prune_by_weight(floor=0.05)`) and the
+floors above disagree about what a single retrieval is worth. That section is
+pure arithmetic on the weights read from the store; it was cross-checked against
+`MemoryStore` itself (150 rows at 0.5 plus 150 reinforced once, decayed 0/5/44/
+45/46/50 times, dry-run prune at floor 0.05), which produced identical counts.
 """
 
 from __future__ import annotations
@@ -75,6 +82,57 @@ def reinforced_weight(accesses: int) -> float:
     reader can argue with the assumption instead of with a hidden number.
     """
     return min(CAP, NEUTRAL + DELTA * accesses)
+
+
+# The library's shipped defaults, read from `MemoryStore.decay` and
+# `MemoryStore.prune_by_weight` signatures.
+DECAY_FACTOR = 0.95
+PRUNE_FLOOR = 0.05
+
+
+def decay_window() -> list[dict[str, object]]:
+    """How many decay passes at defaults leave a never- vs once-retrieved row.
+
+    `decay` is multiplicative, so this is `NEUTRAL * factor**n` for a row that
+    never called `reinforce` and `reinforced_weight(1) * factor**n` for one that
+    did. The floor test is `< floor`, matching `prune_by_weight`. Nothing here
+    consults the store: it is arithmetic on the two starting weights, which is
+    the whole point -- the window where the method does what it claims is a
+    property of the constants, not of the data.
+    """
+    never0 = NEUTRAL
+    once0 = reinforced_weight(1)
+    out: list[dict[str, object]] = []
+    for n in range(0, 70):
+        nw = never0 * DECAY_FACTOR**n
+        ow = once0 * DECAY_FACTOR**n
+        out.append(
+            {
+                "decay_runs": n,
+                "never_retrieved_weight": round(nw, 4),
+                "once_retrieved_weight": round(ow, 4),
+                "never_deleted": nw < PRUNE_FLOOR,
+                "once_deleted": ow < PRUNE_FLOOR,
+            }
+        )
+    return out
+
+
+def decay_summary(window: list[dict[str, object]]) -> dict[str, object]:
+    """The three boundaries, which is all a reader needs from the full table."""
+    first_never = next((w["decay_runs"] for w in window if w["never_deleted"]), None)
+    first_once = next((w["decay_runs"] for w in window if w["once_deleted"]), None)
+    correct = [int(w["decay_runs"]) for w in window if w["never_deleted"] and not w["once_deleted"]]
+    return {
+        "never_retrieved_first_deleted_at_decay_run": first_never,
+        "once_retrieved_first_deleted_at_decay_run": first_once,
+        "decay_runs_where_the_distinction_holds": correct,
+        "note": (
+            "the only runs where weight-based pruning deletes what was never used "
+            "and keeps what was used are bounded by these integers; the method is "
+            "not usable outside them without changing factor or floor"
+        ),
+    }
 
 
 Row = tuple[str, str, int, float, str]
@@ -210,6 +268,7 @@ def main(argv: list[str] | None = None) -> int:
             "multiple invocations rather than one. live counts are the agent's own "
             "notes, unseparable from probe runs against the live store."
         ),
+        "decay_to_default_prune_floor": decay_summary(decay_window()),
     }
 
     print(json.dumps(report, ensure_ascii=False, indent=2))
