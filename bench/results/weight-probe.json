@@ -1,0 +1,157 @@
+{
+ "assumption": "weight = min(1.0, 0.5 + 0.03 * accesses), one reinforce per counted retrieval",
+ "rows": 2999,
+ "groups": {
+  "imported": {
+   "rows": 2893,
+   "accesses": {
+    "non_zero": 1806,
+    "one": 181,
+    "max": 723
+   },
+   "stored_weight": {
+    "n": 2893,
+    "min": 0.5,
+    "p50": 0.5,
+    "p90": 0.5,
+    "p99": 0.5,
+    "max": 0.5,
+    "at_neutral": 2893,
+    "above_neutral": 0
+   },
+   "projected_weight": {
+    "n": 2893,
+    "min": 0.5,
+    "p50": 0.56,
+    "p90": 0.86,
+    "p99": 1.0,
+    "max": 1.0,
+    "at_neutral": 1087,
+    "above_neutral": 1806
+   },
+   "prune_by_weight": {
+    "0.3": {
+     "deleted": 0,
+     "kept": 2893,
+     "kept_pct": 100.0,
+     "deleted_ever_retrieved": 0,
+     "kept_pct_of_ever_retrieved": 100.0,
+     "deleted_text_pct": 0.0,
+     "deleted_with_duplicate_text": 0
+    },
+    "0.5": {
+     "deleted": 0,
+     "kept": 2893,
+     "kept_pct": 100.0,
+     "deleted_ever_retrieved": 0,
+     "kept_pct_of_ever_retrieved": 100.0,
+     "deleted_text_pct": 0.0,
+     "deleted_with_duplicate_text": 0
+    },
+    "0.55": {
+     "deleted": 1268,
+     "kept": 1625,
+     "kept_pct": 56.2,
+     "deleted_ever_retrieved": 181,
+     "kept_pct_of_ever_retrieved": 90.0,
+     "deleted_text_pct": 49.0,
+     "deleted_with_duplicate_text": 931
+    },
+    "0.6": {
+     "deleted": 1671,
+     "kept": 1222,
+     "kept_pct": 42.2,
+     "deleted_ever_retrieved": 584,
+     "kept_pct_of_ever_retrieved": 67.7,
+     "deleted_text_pct": 61.6,
+     "deleted_with_duplicate_text": 937
+    },
+    "0.65": {
+     "deleted": 1845,
+     "kept": 1048,
+     "kept_pct": 36.2,
+     "deleted_ever_retrieved": 758,
+     "kept_pct_of_ever_retrieved": 58.0,
+     "deleted_text_pct": 67.1,
+     "deleted_with_duplicate_text": 940
+    }
+   }
+  },
+  "live": {
+   "rows": 106,
+   "accesses": {
+    "non_zero": 83,
+    "one": 20,
+    "max": 11
+   },
+   "stored_weight": {
+    "n": 106,
+    "min": 0.5,
+    "p50": 0.5,
+    "p90": 0.5,
+    "p99": 0.5,
+    "max": 0.5,
+    "at_neutral": 106,
+    "above_neutral": 0
+   },
+   "projected_weight": {
+    "n": 106,
+    "min": 0.5,
+    "p50": 0.56,
+    "p90": 0.65,
+    "p99": 0.77,
+    "max": 0.83,
+    "at_neutral": 23,
+    "above_neutral": 83
+   },
+   "prune_by_weight": {
+    "0.3": {
+     "deleted": 0,
+     "kept": 106,
+     "kept_pct": 100.0,
+     "deleted_ever_retrieved": 0,
+     "kept_pct_of_ever_retrieved": 100.0,
+     "deleted_text_pct": 0.0,
+     "deleted_with_duplicate_text": 0
+    },
+    "0.5": {
+     "deleted": 0,
+     "kept": 106,
+     "kept_pct": 100.0,
+     "deleted_ever_retrieved": 0,
+     "kept_pct_of_ever_retrieved": 100.0,
+     "deleted_text_pct": 0.0,
+     "deleted_with_duplicate_text": 0
+    },
+    "0.55": {
+     "deleted": 43,
+     "kept": 63,
+     "kept_pct": 59.4,
+     "deleted_ever_retrieved": 20,
+     "kept_pct_of_ever_retrieved": 75.9,
+     "deleted_text_pct": 41.3,
+     "deleted_with_duplicate_text": 0
+    },
+    "0.6": {
+     "deleted": 77,
+     "kept": 29,
+     "kept_pct": 27.4,
+     "deleted_ever_retrieved": 54,
+     "kept_pct_of_ever_retrieved": 34.9,
+     "deleted_text_pct": 75.6,
+     "deleted_with_duplicate_text": 0
+    },
+    "0.65": {
+     "deleted": 91,
+     "kept": 15,
+     "kept_pct": 14.2,
+     "deleted_ever_retrieved": 68,
+     "kept_pct_of_ever_retrieved": 18.1,
+     "deleted_text_pct": 88.5,
+     "deleted_with_duplicate_text": 0
+    }
+   }
+  }
+ },
+ "note": "fib access counts are benchmark traffic, not usage: bench.real.probe queries the store and search() credits every hit (store.py:1364); the 22069 total is not a whole multiple of a 300-query run, so it is multiple invocations rather than one. live counts are the agent's own notes, unseparable from probe runs against the live store."
+}
