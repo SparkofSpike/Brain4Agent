@@ -333,6 +333,29 @@ def cmd_sessions(args: argparse.Namespace) -> int:
         store.close()
 
 
+def cmd_duplicates(args: argparse.Namespace) -> int:
+    """Print the groups of memories that say the same thing more than once.
+
+    Reports only -- this never merges. Two memories may look identical and still
+    belong to different projects, and only the caller can tell (D-028). The point
+    is to make the repetition visible instead of leaving it in a library method
+    no one could reach (D-055, D-057).
+    """
+    store = _open(args)
+    try:
+        groups = store.duplicate_groups(min_size=args.min_size)
+        rows = sum(len(g) for g in groups)
+        print(f"{len(groups)} groups, {rows} memories duplicated")
+        for members in groups[: args.limit]:
+            print(f"  {len(members):4d} copies  {members[0].content[:60].replace(chr(10), ' ')}")
+            print(f"           {len({m.session_id for m in members})} sessions")
+        if len(groups) > args.limit:
+            print(f"  ... {len(groups) - args.limit} more groups (pass --limit)")
+        return 0
+    finally:
+        store.close()
+
+
 def cmd_stats(args: argparse.Namespace) -> int:
     store = _open(args)
     try:
@@ -606,6 +629,12 @@ def build_parser() -> argparse.ArgumentParser:
     i.set_defaults(func=cmd_import)
 
     sub.add_parser("sessions", help="list sessions").set_defaults(func=cmd_sessions)
+
+    du = sub.add_parser("duplicates", help="list groups of memories saying the same thing")
+    du.add_argument("--min-size", type=int, default=2, help="smallest group to report")
+    du.add_argument("--limit", type=int, default=15, help="groups to print")
+    du.set_defaults(func=cmd_duplicates)
+
     sub.add_parser("stats", help="show counts").set_defaults(func=cmd_stats)
 
     pr = sub.add_parser("prune", help="keep only the newest N sessions")

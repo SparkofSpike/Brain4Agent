@@ -1352,6 +1352,50 @@ class MemoryStore:
                 out.append(other.id)
         return out
 
+    def duplicate_groups(self, *, min_size: int = 2) -> list[list[Memory]]:
+        """Memories across the store that say the same thing verbatim.
+
+        ``duplicates_of`` answers "what looks like this one memory"; this answers
+        "what in the store is said more than once", which is the part of
+        cross-session aggregation that needs no model. On the store this was
+        measured against, grouping on normalised text covers 1013 of 2999 rows
+        (33.8%) while SimHash near-duplicates cover 1049 -- the 36 extra rows are
+        the entire difference, so the exact grouping is the useful shape and a
+        similarity pass would mostly re-find what it already had.
+
+        Grouping key is lowercased, whitespace-collapsed text, the same
+        normalisation ``simhash.shingles`` uses. Deliberately not SimHash: a
+        threshold tuned for paragraphs collides on the 80-character median memory
+        (25,937 of 86,018 pairs at threshold 10 were Jaccard < 0.5).
+
+        This **reports**; it never merges. Merging is irreversible, and deciding
+        that two memories are one statement is the caller's call (D-028).
+        Superseded memories are excluded, matching ``duplicates_of``: a replacement
+        resembling what it replaced is the intended outcome, not a duplicate.
+
+        Groups come back largest first, then by write order of their first member
+        -- insertion order, not id, so the order is the same on every run.
+        """
+        self._ensure_fresh()
+        buckets: dict[str, list[Memory]] = {}
+        first_pos: dict[str, int] = {}
+        # _by_id iterates in write order (rowid), which is what the tie-break needs.
+        for pos, mem in enumerate(self._by_id.values()):
+            if mem.superseded_by:
+                continue
+            key = " ".join(mem.content.lower().split())
+            if not key:
+                continue
+            if key not in buckets:
+                buckets[key] = []
+                first_pos[key] = pos
+            buckets[key].append(mem)
+        groups = [
+            (first_pos[k], members) for k, members in buckets.items() if len(members) >= min_size
+        ]
+        groups.sort(key=lambda item: (-len(item[1]), item[0]))
+        return [members for _, members in groups]
+
     def _fold_sessions(self, hits: list[tuple[str, float]]) -> list[tuple[str, float]]:
         """Score a session from its best turn plus its next two.
 

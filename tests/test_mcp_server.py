@@ -57,6 +57,7 @@ class TestHandshake:
             "b4a_stats",
             "b4a_reinforce",
             "b4a_forget_decayed",
+            "b4a_duplicates",
         }
 
     def test_every_tool_has_schema(self, server: Server) -> None:

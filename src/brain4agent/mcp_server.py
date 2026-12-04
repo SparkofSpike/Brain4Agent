@@ -295,6 +295,22 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "b4a_duplicates",
+        "description": (
+            "List groups of memories that say the same thing verbatim. Reports only: "
+            "nothing is merged, because two identical texts can still belong to "
+            "different projects and only you can tell. Use it to find what the "
+            "store repeats; then supersede or forget the copies you do not want."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "min_size": {"type": "integer", "default": 2},
+                "limit": {"type": "integer", "default": 20},
+            },
+        },
+    },
 ]
 
 
@@ -380,6 +396,8 @@ class Server:
             return self._reinforce(args)
         if name == "b4a_forget_decayed":
             return self._forget_decayed(args)
+        if name == "b4a_duplicates":
+            return self._duplicates(args)
         raise _ToolError(f"unknown tool: {name}")
 
     # -- tools -------------------------------------------------------------
@@ -521,6 +539,45 @@ class Server:
                     "deleted" if apply else "would_delete": victims,
                     "total": self.store.stats()["turns"],
                 }
+            )
+        )
+
+    def _duplicates(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Groups of verbatim-equal memories. Reports; never merges (D-028).
+
+        ``sessions`` is reported per group because that is the number that makes
+        the repetition matter: the same line written once in 140 sessions is 140
+        retrieval candidates for one statement. Full memory text is returned because
+        this tool's whole purpose is for the caller to read the copies and decide
+        which to keep -- unlike ``_recall``, it is not summarising anything.
+        """
+        min_size = _arg_int(args, "min_size", 2)
+        limit = _arg_int(args, "limit", 20)
+        if min_size < 2:
+            raise _ToolError("min_size must be at least 2; a group of one is not a duplicate")
+        if limit < 1:
+            raise _ToolError("limit must be at least 1")
+        groups = self.store.duplicate_groups(min_size=min_size)
+        shown = groups[:limit]
+        payload = [
+            {
+                "count": len(members),
+                "sessions": len({m.session_id for m in members}),
+                "memory_ids": [m.id for m in members],
+                "content": members[0].content,
+            }
+            for members in shown
+        ]
+        return _text(
+            json.dumps(
+                {
+                    "groups": len(groups),
+                    "memories_duplicated": sum(len(g) for g in groups),
+                    "shown": len(shown),
+                    "truncated": len(groups) > limit,
+                    "duplicates": payload,
+                },
+                ensure_ascii=False,
             )
         )
 
