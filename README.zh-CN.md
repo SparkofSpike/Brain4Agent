@@ -120,6 +120,19 @@ removed 12 memories below weight 0.05
 一次要删超过半个库时，`prune-by-weight` 不删而是报错退出 —— 那只说明阈值设错了，
 不代表半库记忆都没用。`--force` 才是确认。
 
+库里有哪些话被反复写下来，不用模型就能看出来：
+
+```bash
+$ brain4agent duplicates
+45 groups, 1013 memories duplicated
+   140 copies  the deploy step is documented in docs/deploy.md
+           140 sessions
+    12 copies  retries need a backoff, not a fixed sleep
+            12 sessions
+```
+
+它只报数，不合并。两句话可以一字不差却属于不同项目，合不合由你决定（D-028）。
+
 ### MCP server
 
 ```json
@@ -130,7 +143,7 @@ removed 12 memories below weight 0.05
 }}}
 ```
 
-九个工具：
+十个工具：
 
 | 工具 | 用途 |
 |---|---|
@@ -143,6 +156,7 @@ removed 12 memories below weight 0.05
 | `b4a_stats` | 计数 |
 | `b4a_reinforce` | 提高一条记忆的权重；开了 `BRAIN4AGENT_REINFORCE=1` 后检索会自己调它 |
 | `b4a_forget_decayed` | 先衰减，再统计或删除低于阈值的记忆；**不带 `apply` 就是空跑** |
+| `b4a_duplicates` | 说出同一句话的记忆分组；只报数，从不合并 |
 
 `b4a_forget_decayed` 拒绝一次删掉超过半个库，`decay` 会跳过被检索返回过的记忆 ——
 这两道守卫都是因为均匀衰减在默认参数下「45 次删光、44 次一条不删」（D-055、D-056）。
@@ -428,10 +442,10 @@ hit@10 已经饱和；只有 hit@1 和 MRR 有区分度。
 | 结构化记忆（带类型的事实、偏好、实体） | **部分实现。** `kind` 是自由文本标签，`tags` 是作用域，`refs` 是链接。没有 schema，没有校验。 |
 | 时序 / 图记忆（有效期窗口、关系演化） | **部分实现。** 事实是双时间的：半开区间 `[valid_from, valid_to)` 表示它何时为真，`[known_from, known_to)` 表示本库何时相信它，可用 `as_of` 与 `known_as_of` 查询且可组合（D-047、D-054）；`supersede` 在替代项的起点关闭有效期窗口，在替代项的 `known_from` 关闭置信窗口。缺的是图：一跳 `refs`（PrecisionMemBench 上 4/4），没有跨跳的关系演化，也没有查询时遍历（D-024）。 |
 | 冲突消解 | **已实现。** `supersede(old, new)`；被替代的记忆不再出现。PrecisionMemBench 替代类别：3/3。 |
-| 写入侧去重 / 模式抽取 | **未实现。** 抽取功能存在（`remember()`），**默认关闭**（D-023）。 |
+| 写入侧去重 / 模式抽取 | **未实现。** 抽取功能存在（`remember()`），**默认关闭**（D-023）。重复由 `duplicates_of`（单条）和 `duplicate_groups`（整库，CLI `duplicates` / MCP `b4a_duplicates`）报出，从不合并（D-028、D-057）。 |
 | 多检索器融合 | **未实现。** 只有一个检索器：BM25。 |
 | 遗忘 / 归并 | **部分实现。** `prune(keep_sessions=N)` 按新近程度控制体积。`decay` 和 `prune_by_weight` 在 CLI（`decay`、`prune-by-weight`）和 MCP（`b4a_forget_decayed`）上都有，且都带守卫：`decay` 跳过被检索返回过的记忆，裁剪拒绝一次删掉超过半个库，所以 D-055 实测的「45 次删光」不会再发生。**默认空跑**，要 `--apply` / `apply: true` 才真删。归并仍然没有：没有任何东西做合并或摘要。要把噪声语料救回来，得删掉 95%（D-022）。 |
-| 跨会话聚合 | **未实现。** |
+| 跨会话聚合 | **部分实现。** `duplicates` / `b4a_duplicates` 把说同一句话的记忆按跨会话分组，全程零模型：真实库 2999 行里有 1013 行（33.8%）落在 45 组，最大一组 140 条副本。只报数，不合并。按主题的聚合仍然没有 —— 相似度聚类只能多捞 36 行，精确文本分组已是重复能支撑的全部（D-057）。 |
 | 主动召回 | **部分实现。** `recall-context` 供客户端 hook 使用；没有调度器。 |
 | 多模态 | **未实现。** |
 | 幻觉防御 | **部分实现。** 证据与结论分离、`corpus_missing`、judge 三态。没有任何东西能检测「检索对了但答案错了」。 |
@@ -448,7 +462,13 @@ hit@10 已经饱和；只有 hit@1 和 MRR 有区分度。
 实测过的「45 次删光」发生（D-055、D-056）。
 
 **仍然只在库里：** `duplicates_of` 在 `cli.py` 和 `mcp_server.py` 里出现 **0** 次。
-它只报告近重复、从不合并，所以没有工具（D-028、D-055）。
+它回答「哪条记忆和这条像」，不在检索路径上；整库的问题是 `duplicate_groups`，
+出口是 CLI `duplicates` 和 MCP `b4a_duplicates`。
+
+**也已上产品接口：** 重复本身 —— 跨会话聚合里唯一不需要模型的那部分。CLI
+`duplicates` 和 MCP `b4a_duplicates` 打印「说同一句话」的记忆分组，每组带条数与
+会话数。只报不合并：两条一字不差的记忆是不是同一件事，由调用方判断（D-028）。
+真实库上 2999 行里有 1013 行（33.8%）落进 45 组（D-057）。
 
 **新增：** 近重复检测（`duplicates_of`，SimHash；只报告不合并，
 不放在检索路径上）和带守卫的权重信号（`reinforce`、`decay`、`prune_by_weight`，
@@ -471,14 +491,14 @@ hit@10 已经饱和；只有 hit@1 和 MRR 有区分度。
 那一刻不成立、或者那时还没被相信——正是 D-018 用 27 次假拒答分开的那种区别。
 
 **未实现：** 跨会话综合、多模态、`kind` 的 schema、多检索器融合、
-召回调度器、跨 `refs` 的查询时遍历。
+召回调度器、跨 `refs` 的查询时遍历。重复能被报出（`duplicates`），但不会被合并（D-057）。
 
 **测过并否决：** 查询时图遍历（D-024）、写入时抽取（D-023）、把 LoCoMo 会话
 切块检索（D-037）、用 store 自己的分词器跑 LongMemEval（D-037）、最小跨度与
 早位置重排（D-042）。
 
 发布历史见 [CHANGELOG.md](CHANGELOG.md)。[决策日志](docs/decisions.md)记录了
-54 条；[研究笔记](docs/research.md)和[版图分析](docs/landscape.md)覆盖周边领域。
+57 条；[研究笔记](docs/research.md)和[版图分析](docs/landscape.md)覆盖周边领域。
 
 ## 参与贡献
 

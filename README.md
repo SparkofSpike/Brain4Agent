@@ -128,6 +128,20 @@ removed 12 memories below weight 0.05
 more than half the store -- that combination means the floor is wrong, not that
 half the memories are worthless. `--force` is the acknowledgement.
 
+What the store repeats, without a model in the loop:
+
+```bash
+$ brain4agent duplicates
+45 groups, 1013 memories duplicated
+   140 copies  the deploy step is documented in docs/deploy.md
+           140 sessions
+    12 copies  retries need a backoff, not a fixed sleep
+            12 sessions
+```
+
+It only reports. Two memories can say the same thing and still belong to
+different projects, so merging them is your call, not the tool's (D-028).
+
 ### MCP server
 
 ```json
@@ -138,7 +152,7 @@ half the memories are worthless. `--force` is the acknowledgement.
 }}}
 ```
 
-Nine tools:
+Ten tools:
 
 | Tool | Purpose |
 |---|---|
@@ -151,6 +165,7 @@ Nine tools:
 | `b4a_stats` | Counts |
 | `b4a_reinforce` | Raise one memory's weight; retrieval does this itself when `BRAIN4AGENT_REINFORCE=1` |
 | `b4a_forget_decayed` | Decay, then count or delete rows below a floor; **dry run unless `apply` is true** |
+| `b4a_duplicates` | Groups of memories saying the same thing; reports, never merges |
 
 `b4a_forget_decayed` refuses to delete more than half the store in one call, and
 `decay` skips any memory a search has returned -- both guards exist because
@@ -503,10 +518,10 @@ unambiguous.
 | Structured memory (typed facts, preferences, entities) | **Partial.** `kind` is a free-form label, `tags` are scopes, `refs` are links. No schema, no validation. |
 | Temporal / graph memory (validity windows, relation evolution) | **Partial.** Facts are bitemporal: a half-open `[valid_from, valid_to)` axis for when something was true and a half-open `[known_from, known_to)` axis for when this store believed it, queried by `as_of` and `known_as_of` and composable (D-047, D-054); `supersede` closes the validity window at the replacement's start and the belief at the replacement's `known_from`. What is missing is the graph: one-hop `refs` (4/4 on PrecisionMemBench), no relation evolution across hops and no query-time traversal (D-024). |
 | Conflict resolution | **Built.** `supersede(old, new)`; the replaced memory stops surfacing. PrecisionMemBench supersession category: 3/3. |
-| Write-path deduplication / pattern extraction | **Not built.** Extraction exists (`remember()`) and is **off by default** (D-023). Near-duplicates are reported by `duplicates_of`, never merged (D-028), and `duplicates_of` itself has no CLI or MCP surface (D-055). |
+| Write-path deduplication / pattern extraction | **Not built.** Extraction exists (`remember()`) and is **off by default** (D-023). Repetition is reported by `duplicates_of` (one memory) and `duplicate_groups` (whole store, on CLI `duplicates` and MCP `b4a_duplicates`); nothing is ever merged (D-028, D-057). |
 | Multi-retriever fusion | **Not built.** One retriever: BM25. |
 | Forgetting / consolidation | **Partial.** `prune(keep_sessions=N)` is recency-based size control. `decay` and `prune_by_weight` are on the CLI (`decay`, `prune-by-weight`) and in MCP (`b4a_forget_decayed`), both guarded: `decay` skips memories a search has returned, and pruning refuses to delete more than half the store unless told to, so the 45-pass wipe D-055 measured cannot happen. **Dry run by default** -- `--apply`/`apply: true` is required to delete. Consolidation is still absent: nothing merges or summarises. Recovering a noisy corpus needs deleting 95% of it (D-022). |
-| Cross-session aggregation | **Not built.** |
+| Cross-session aggregation | **Partial.** `duplicates` / `b4a_duplicates` groups memories that say the same thing, across sessions, with no model in the loop: 1013 of 2999 rows (33.8%) on the real store fall into 45 groups, the largest holding 140 copies. Reports only; nothing is merged. Topic-level aggregation is still absent -- a SimHash similarity pass adds 36 rows to that 1013, so grouping on exact text is the whole of what the repetition supports (D-057). |
 | Proactive recall | **Partial.** `recall-context` for client-side hooks; no scheduler. |
 | Multimodal | **Not built.** |
 | Hallucination defence | **Partial.** Evidence/verdict separation, `corpus_missing`, three-state judge. Nothing detects a wrong answer produced from a correct retrieval. |
@@ -524,9 +539,16 @@ reachable as CLI `reinforce` / `decay` / `prune-by-weight` and as MCP
 call, and decay skips memories a search has returned -- the guards that keep
 the measured 45-pass wipe from happening (D-055, D-056).
 
+**Also on the product surface:** repetition, which was the one part of
+cross-session aggregation that needs no model. CLI `duplicates` and MCP
+`b4a_duplicates` print the groups of memories saying the same thing, with a
+count and a session count per group. They report and never merge: telling two
+memories are one statement is the caller's call (D-028), and a run against the
+real store puts 1013 of 2999 rows (33.8%) into 45 groups (D-057).
+
 **Still library-only:** `duplicates_of` has **zero** occurrences in `cli.py`
-and `mcp_server.py`. It reports near-duplicates and never merges, so it has no
-tool (D-028, D-055).
+and `mcp_server.py`. It answers "what looks like this one memory" and is not on
+the search path; the store-wide question goes through `duplicate_groups`.
 
 **New:** near-duplicate detection (`duplicates_of`, SimHash; reports, does not
 merge, and is not on the search path) and a guarded weight signal (`reinforce`,
@@ -555,6 +577,7 @@ refusals separating.
 
 **Not built:** cross-session synthesis, multimodal, schema on `kind`,
 multi-retriever fusion, a recall scheduler, query-time traversal across `refs`.
+Repetition is reported (`duplicates`) but not merged (D-057).
 
 **Measured and rejected:** query-time graph traversal (D-024), write-time
 extraction (D-023), chunking LoCoMo sessions for retrieval (D-037), running
@@ -562,7 +585,7 @@ LongMemEval on the store's own tokenisers (D-037), minimum-span and
 early-position re-ranks (D-042).
 
 Release history is in [CHANGELOG.md](CHANGELOG.md). The
-[decision log](docs/decisions.md) records 55 entries; the
+[decision log](docs/decisions.md) records 57 entries; the
 [research notes](docs/research.md) and [landscape analysis](docs/landscape.md)
 cover the field.
 

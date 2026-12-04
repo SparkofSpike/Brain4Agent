@@ -4137,3 +4137,51 @@ live store's history is one of uniform zeroes (D-055). That experiment needs a
 store that has run with `BRAIN4AGENT_REINFORCE=1` for long enough to have a
 distribution, which no store has yet.
 
+## D-057 Repetition is reported as groups of identical text, because similarity adds 36 rows
+
+**Context.** "Cross-session aggregation" had no implementation and no shape. The
+live store is 2999 memories across 2999 sessions -- one turn per session -- so
+there is no session-level material to synthesise from. What a store like that
+actually contains, measured by `bench/real/cluster_probe.py` on a copy, is
+repetition: 86018 near-duplicate pairs, **every one of them across sessions and
+none within one** (50099 exact text, 9982 at Jaccard >= 0.5, 25937 on the SimHash
+collision band alone). The same sentence, written down again in a new session, is
+the dominant structure. That is what a memory for an agent accumulates when the
+agent keeps hitting the same problem.
+
+**Decision.** Group memories whose text is identical after normalisation, and
+report the groups. The key is `" ".join(content.lower().split())` -- lowercased
+and whitespace-collapsed, nothing else. Superseded rows are excluded: a replaced
+row is a candidate for being the same statement, not an example of one. Groups
+are ordered largest first, ties by write order. CLI `duplicates` (`--min-size`,
+`--limit`) and MCP `b4a_duplicates` both call the same
+`store.duplicate_groups(*, min_size=2)`; the library method `duplicates_of` stays
+the per-memory question and still has no surface of its own.
+
+On the real store, **1013 of 2999 rows (33.8%) fall into 45 groups**, the largest
+holding 140 copies across 140 sessions. One in three memories is a copy of
+another memory.
+
+**The richer answer was tested and rejected.** Similarity clustering was the
+obvious stronger version -- SimHash near-duplicates cover 1049 rows (35.0%), and
+the question was whether that catches repetition exact text misses. It adds
+**36 rows**: 1049 against 1013. For an O(n^2) claim over the whole store, 1.2
+percentage points does not buy a similarity threshold nobody can pick. The probe
+archives both numbers, so the rejected version keeps its evidence.
+
+**The topic-tag hypothesis was rejected too.** Rare terms (document frequency
+<= 6) looked like free topic labels: 30866 of them, median session span 1.0, p90
+3, max 6, with 8143 appearing in more than one session. But the widest buckets
+are all numerals -- `002`, `1.5`, `133`, `234.22`, `2725380076`, `33`, `37`, `39`,
+`49` -- each spread over 6 sessions. Numerals recur across unrelated turns, so
+the tag they would produce names nothing. Grouping on exact text is what the
+repetition actually supports.
+
+**What this does not establish.** Nothing is merged and nothing is summarised.
+The tool says the same sentence appears 140 times; whether those 140 are one fact
+or 140 separate episodes is the caller's call (D-028), which is also why no
+write-path deduplication is switched on. Topic-level aggregation still does not
+exist: the rejected similarity pass is the closest evidence, and it is 36 rows.
+Retrieval is untouched by this decision, and no benchmark number moved -- the
+numbers here come from the real store, because that is where repetition lives.
+

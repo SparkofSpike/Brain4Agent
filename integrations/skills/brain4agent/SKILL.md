@@ -73,6 +73,10 @@ brain4agent --db <db> reinforce <memory_id>
 brain4agent --db <db> decay --factor 0.95
 brain4agent --db <db> prune-by-weight --floor 0.05
 
+# 重复：谁在反复说同一句话（只报不合并）
+# 每组带条数和会话数，--min-size 调最小条数
+brain4agent --db <db> duplicates
+
 # 批量导入 JSONL（每行一个对象，content 必填）
 brain4agent --db <db> import conversations.jsonl
 ```
@@ -109,7 +113,7 @@ brain4agent --db <db> import conversations.jsonl
 
 ## 供 agent 直接调用（MCP）
 
-不需要 CLI 时可以配成 MCP server，一共九个工具：
+不需要 CLI 时可以配成 MCP server，一共十个工具：
 
 - `b4a_remember` —— 存一轮对话，返回 session id；`valid_from` / `known_from`
   分别是「何时为真」与「何时得知」。
@@ -131,6 +135,10 @@ brain4agent --db <db> import conversations.jsonl
   所以一次删超过 `max_fraction`（0.5）就拒绝（CLI 用 `--force` 才是故意
   绕过），且库不足 10 条时守卫停用，免得「只有 1 条」被判成删了 100%。
   这是权重侵蚀式的遗忘，不是归并：不合并、不摘要（D-056）。
+- `b4a_duplicates` —— 说同一句话的记忆分组，每组带条数与会话数（`min_size`
+  默认 2）。**只报不合并**：两行字一字不差也可能是不同项目的事，合不合由你
+  定（D-028）。真实库 2999 行里 1013 行（33.8%）落在 45 组，最大一组 140 条；
+  相似度聚类只多捞 36 行，精确文本分组已是重复能支撑的全部（D-057）。
 
 ```json
 {"mcpServers": {"brain4agent": {

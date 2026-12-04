@@ -17,6 +17,12 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   so weight can follow what was actually used. Off by default: the published
   benchmark numbers were all measured with it off.
 
+- `duplicates` (CLI) and `b4a_duplicates` (MCP) report groups of memories saying
+  the same thing, with a count and a session count per group. They report and
+  never merge -- the store-wide counterpart of `duplicates_of`, which stays
+  library-only. On the live store 1013 of 2999 memories (33.8%) fall into 45
+  groups, the largest holding 140 copies (D-057).
+
 ## [0.2.0] - 2026-11-23
 
 Second minor release. Twelve decision-log entries ship here (D-043 to D-054):

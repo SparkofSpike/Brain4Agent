@@ -121,6 +121,20 @@ removed 12 memories below weight 0.05
 非ゼロで終了する —— それはしきい値が間違っているという意味で、記憶の半分が
 無価値だという意味ではない。`--force` がその承認である。
 
+ストアが何を繰り返しているかは、モデル無しに見える:
+
+```bash
+$ brain4agent duplicates
+45 groups, 1013 memories duplicated
+   140 copies  the deploy step is documented in docs/deploy.md
+           140 sessions
+    12 copies  retries need a backoff, not a fixed sleep
+            12 sessions
+```
+
+報告するだけでマージしない。一字一句同じでも別プロジェクトのことがあり、
+統合するかは呼び出し側が決める（D-028）。
+
 ### MCP サーバー
 
 ```json
@@ -131,7 +145,7 @@ removed 12 memories below weight 0.05
 }}}
 ```
 
-ツールは九つ:
+ツールは十個:
 
 | ツール | 用途 |
 |---|---|
@@ -144,6 +158,7 @@ removed 12 memories below weight 0.05
 | `b4a_stats` | 件数 |
 | `b4a_reinforce` | 1 件の重みを上げる。`BRAIN4AGENT_REINFORCE=1` なら検索が自分で呼ぶ |
 | `b4a_forget_decayed` | 減衰させ、しきい値未満の件数を数えるか削除する。**`apply` 無しは空振り** |
+| `b4a_duplicates` | 同じことを言っている記憶のグループ。報告のみでマージしない |
 
 `b4a_forget_decayed` は 1 回でストアの半分を超える削除を拒否し、`decay` は
 検索が返した記憶を飛ばす。どちらも、既定値での均一な減衰が「45 回で全消し、
@@ -437,7 +452,16 @@ LoCoMo の数値とは比較できない。
 この三つのガードが、実測した「45 回で全消し」を起こさせない（D-055、D-056）。
 
 **まだライブラリのみ:** `duplicates_of` は `cli.py` と `mcp_server.py` に **0** 回。
-近似重複を報告するだけでマージしないので、ツールを持たない（D-028、D-055）。
+「この記憶に似ているのはどれか」に答えるメソッドで、検索経路には載らない。
+ストア全体の問いは `duplicate_groups` で、CLI `duplicates` と MCP
+`b4a_duplicates` が出口である。
+
+**これも製品のインターフェースに出た:** 繰り返しそのもの —— セッション横断の
+集約のうち、モデルを必要としない唯一の部分。CLI `duplicates` と MCP
+`b4a_duplicates` は同じことを言っている記憶のグループを、件数とセッション数
+付きで出力する。報告のみでマージしない —— 二つの記憶が同一の文でも同じ事実かは
+呼び出し側が決める（D-028）。実ストアでは 2999 行のうち 1013 行（33.8%）が
+45 グループに入る（D-057）。
 
 **追加済み:** 近似重複の検出（`duplicates_of`、SimHash。報告のみでマージせず、
 検索経路には載らない）と、ガード付きの重みシグナル（`reinforce`、`decay`、
@@ -465,13 +489,14 @@ LoCoMo の数値とは比較できない。
 
 **未実装:** セッション横断の合成、マルチモーダル、`kind` のスキーマ、
 複数検索器の統合、リコールのスケジューラ、`refs` をまたぐクエリ時の走査。
+繰り返しは報告されるが（`duplicates`）、マージはされない（D-057）。
 
 **測定して却下:** クエリ時のグラフ走査（D-024）、書き込み時の抽出（D-023）、
 LoCoMo セッションのチャンク化（D-037）、LongMemEval をストア自身の
 トークナイザで走らせること（D-037）、最小スパンと早期位置の再ランク（D-042）。
 
 リリース履歴は [CHANGELOG.md](CHANGELOG.md) に。
-[決定ログ](docs/decisions.md) は 54 項目を記録している。
+[決定ログ](docs/decisions.md) は 57 項目を記録している。
 [リサーチノート](docs/research.md) と
 [ランドスケープ分析](docs/landscape.md) が周辺領域を扱う。
 

@@ -122,6 +122,20 @@ removed 12 memories below weight 0.05
 종료한다 —— 그건 임계값이 틀렸다는 뜻이지, 기억의 절반이 무가치하다는 뜻이
 아니다. `--force`가 그에 대한 승인이다.
 
+저장소가 무엇을 반복하는지는 모델 없이 보인다:
+
+```bash
+$ brain4agent duplicates
+45 groups, 1013 memories duplicated
+   140 copies  the deploy step is documented in docs/deploy.md
+           140 sessions
+    12 copies  retries need a backoff, not a fixed sleep
+            12 sessions
+```
+
+보고만 하고 병합하지 않는다. 한 글자도 같은 문장도 다른 프로젝트의 것일 수 있어,
+합칠지는 호출측이 정한다(D-028).
+
 ### MCP 서버
 
 ```json
@@ -132,7 +146,7 @@ removed 12 memories below weight 0.05
 }}}
 ```
 
-도구는 아홉 개:
+도구는 열 개:
 
 | 도구 | 용도 |
 |---|---|
@@ -145,6 +159,7 @@ removed 12 memories below weight 0.05
 | `b4a_stats` | 개수 |
 | `b4a_reinforce` | 기억 하나의 가중치를 올린다. `BRAIN4AGENT_REINFORCE=1`이면 검색이 스스로 호출한다 |
 | `b4a_forget_decayed` | 감쇠 후 임계값 미만을 세거나 삭제한다. **`apply` 없이는 빈 실행** |
+| `b4a_duplicates` | 같은 말을 하는 기억의 그룹. 보고만 하고 병합하지 않는다 |
 
 `b4a_forget_decayed`는 한 번에 저장소 절반 넘게 지우는 걸 거부하고, `decay`는
 검색이 반환한 기억을 건넌다. 둘 다 기본값에서 균일 감쇠가 "45회면 전부 삭제,
@@ -437,7 +452,15 @@ MRR     0.7921
 이 세 보호책이 실측한 "45회 전부 삭제"를 막는다(D-055, D-056).
 
 **아직 라이브러리에만:** `duplicates_of`는 `cli.py`와 `mcp_server.py`에 **0**회.
-근사 중복을 보고만 하고 병합하지 않으므로 도구가 없다(D-028, D-055).
+"이 기억과 비슷한 것은 어느 것인가"에 답하는 메서드이고 검색 경로에는 올라가지
+않는다. 스토어 전체의 질문은 `duplicate_groups`이며 CLI `duplicates`와 MCP
+`b4a_duplicates`가 출구다.
+
+**이것도 제품 표면에 올라옴:** 반복 자체 — 세션 간 집계 중 모델을 필요로 하지
+않는 유일한 부분. CLI `duplicates`와 MCP `b4a_duplicates`는 같은 말을 하는
+기억의 그룹을 건수와 세션 수와 함께 보여준다. 보고만 하고 병합하지 않는다 —
+두 기억이 같은 문장이라도 같은 사실인지는 호출측이 정한다(D-028). 실제 스토어에서
+2999행 중 1013행(33.8%)이 45개 그룹에 들어간다(D-057).
 
 **추가됨:** 근사 중복 탐지(`duplicates_of`, SimHash. 보고만 하고 병합하지 않으며
 검색 경로에 올라가지 않는다)와 보호책이 달린 가중치 신호(`reinforce`, `decay`,
@@ -462,14 +485,15 @@ PrecisionMemBench, LongMemEval, 실제 스토어의 키워드 질의는 모두 �
 않았는지. D-018이 27건의 잘못된 거부를 가르는 데 쓴 것과 같은 구분이다.
 
 **미구현:** 세션 간 합성, 멀티모달, `kind`의 스키마, 다중 검색기 융합,
-리콜 스케줄러, `refs`를 넘는 질의 시점 순회.
+리콜 스케줄러, `refs`를 넘는 질의 시점 순회. 반복은 보고되지만(`duplicates`)
+병합되지는 않는다(D-057).
 
 **측정 후 기각:** 질의 시점 그래프 순회(D-024), 쓰기 시점 추출(D-023),
 LoCoMo 세션 청킹(D-037), LongMemEval을 스토어 자체 토크나이저로 실행하는 것
 (D-037), 최소 스팬과 조기 위치 재순위(D-042).
 
 릴리스 이력은 [CHANGELOG.md](CHANGELOG.md)에 있다.
-[결정 로그](docs/decisions.md)는 54개 항목을 기록한다.
+[결정 로그](docs/decisions.md)는 57개 항목을 기록한다.
 [연구 노트](docs/research.md)와 [지형 분석](docs/landscape.md)은 주변 분야를
 다룬다.
 

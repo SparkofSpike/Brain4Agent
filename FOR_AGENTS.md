@@ -84,7 +84,7 @@ Add this to the client's MCP configuration and restart it:
 database per project, and use the same path for the whole task — a memory
 written to one file is invisible from another.
 
-Nine tools:
+Ten tools:
 
 - **`b4a_remember`** — store one turn; returns a session id. Pass `session_id`
   to append to an existing conversation. Store raw text by default:
@@ -132,6 +132,14 @@ Nine tools:
   that deliberately — and the guard is disabled under 10 rows so a one-memory
   store is not "100%". This is forgetting as weight erosion, not consolidation;
   nothing is merged or summarized (D-055, D-056).
+- **`b4a_duplicates`** — groups of memories saying the same thing, with the copy
+  count and the session count per group. `min_size` defaults to 2. Reports only:
+  two identical lines can describe different projects, so merging stays the
+  caller's decision (D-028). On the real store 1013 of 2999 rows (33.8%) fall
+  into 45 groups, the largest holding 140 copies; a SimHash pass adds 36 rows to
+  that count, so exact text is the whole of what the repetition supports (D-057).
+  Library callers get the same answer from `duplicate_groups`; `duplicates_of`
+  answers the narrower "what looks like this one memory".
 
 ### Skill (no client restart)
 
