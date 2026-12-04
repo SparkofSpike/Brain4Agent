@@ -1,0 +1,27 @@
+{
+  "source": "synthetic 20000 rows",
+  "rows": 20000,
+  "db_mb": 12.198,
+  "resident_mb": 114.35,
+  "resident_peak_mb": 133.98,
+  "resident_kb_per_memory": 5.58,
+  "resident_bytes_per_token": 166.0,
+  "tokens": 688877,
+  "tokens_per_memory": 34.4,
+  "content_chars_mean": 44.0,
+  "tokens_column_chars_mean": 120.8,
+  "scan_ms": 148.97,
+  "open_ms": 1463.63,
+  "search_after_write_ms": 18.5,
+  "query_ms": {
+    "keywords": 34.18,
+    "sentence": 241.66
+  },
+  "write_ms_per_search": 0.171,
+  "proximity_fired": "1/48",
+  "extrapolated_resident_mb": {
+    "10000": 57.0,
+    "100000": 572.0,
+    "1000000": 5717.0
+  }
+}

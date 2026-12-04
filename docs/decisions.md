@@ -2704,19 +2704,21 @@ store, repeated runs on an idle machine:
 | query, 40-character sentence | 20.7-25.8 ms |
 | write per search (1 commit, 5 rows) | 0.12-0.17 ms |
 
-**The row that matters is the one marked in bold.** `add()` sets `_dirty`; the
-next `search()` calls `_ensure_fresh`, sees the flag and rebuilds the whole
-index. A read-only benchmark never touches that path, so the first version of
-this probe reported the open cost and left writes looking free. In an agent loop
-that stores a turn and immediately asks a question -- the ordinary shape -- this
-is the dominant latency, twice the open cost, and it has nothing to do with
-SQLite: the cost is the in-memory index layer above it.
+**The row that matters is the one marked in bold** -- and D-049 has since made it
+cheap. That 402 ms was `add()` setting `_dirty` so the next `search()` rebuilt the
+whole index. `add()` now extends the index in place (D-049), so the same column
+re-measures at 3.1 ms on the current snapshot. The text below is kept because it
+records why this path is easy to miss, not because the cost still stands: a
+read-only benchmark never touches it, so the first version of this probe reported
+the open cost and left writes looking free. The remaining per-write cost is the
+deferred `BM25._touch_stats` pass, ~11 ms, and it lands in that column.
 
 For the same reason `PRAGMA data_version` is not the 55us win an older docstring
 in `store.py` implies. The pragma costs 6.4 us (measured, 200 samples), and when
-it reports a sibling's commit it triggers the same full rebuild. A long-lived MCP
-server and a CLI on one file therefore pay 400 ms on the first query after either
-writes.
+it reports a sibling's commit it still triggers a full rebuild of that process --
+now 499 ms on 3k rows rather than the 402 ms wall-clock the write cycle used to
+pay at every search. A long-lived MCP server and a CLI on one file therefore pay
+that once, when one of them writes and the other then queries.
 
 `resident` is the whole object graph, not an isolated index: `Memory` instances,
 `_by_session`, `_by_id`, the per-session lowercase text, the term counters and
@@ -2734,17 +2736,27 @@ difference is query length. The probe now prints the fired count so the two do
 not get conflated again.
 
 Linearity was checked on synthetic stores at 34 tokens per memory, shorter than
-the real corpus:
+the real corpus. **These are pre-D-049 numbers: read the `first search after write`
+column as history, not as current cost.**
 
-| rows | resident | per token | open | first search after write |
+| rows | resident | per token | open | first search after write (then) |
 |---|---|---|---|---|
 | 3,000 | 17.5 MB | 169 B | 169 ms | 182 ms |
 | 20,000 | 111.9 MB | 162 B | 1,289 ms | 1,424 ms |
 
-Per-token cost moves 4% across a 6.7x range, and the rebuild scales with it. The
+Per-token cost moves 4% across a 6.7x range, and the rebuild scaled with it. The
 synthetic corpus is template-generated and far more repetitive than real
-memories, so its query latency is pessimistic; its size and rebuild numbers are
+memories, so its query latency is pessimistic; its size and open-time numbers are
 the usable part.
+
+**Re-measured after D-049 (2026-12).** `add()` now extends the index instead of
+setting `_dirty`, so the write-adjacent column collapsed: 18.5 / 15.1 / 14.7 ms
+across three runs on the same 20,000-row shape, and 3.1 ms on a 2,999-row snapshot.
+`open` did not move with it -- 1,463 / 1,523 / 1,548 ms at 20,000 rows, 499 ms at
+3k -- and that is now the only one-time cost left to watch. Archived as
+`bench/results/storage-probe.json`; re-run with
+`python -m bench.storage.probe --synth 20000`. The resident figures below still
+hold because they measure the object graph, which D-049 did not change.
 
 **Projected.** At 83 tokens per memory and 145 bytes per token:
 
@@ -2754,12 +2766,20 @@ the usable part.
 | 100,000 | 1.2 GB |
 | 1,000,000 | 12 GB |
 
-Read that against the rebuild measurements, not the file size: at 20k rows the
-first query after a write already costs 1.4 s, which is where this design stops
-being usable regardless of how much RAM is left. The two corpora do not convert
-cleanly -- the real store packs 83 index tokens per memory against the synthetic
-34 -- so the real store reaches a one-second rebuild nearer 7k memories than
-20k. Re-measure rather than scale.
+Read that against the open-time rebuild, not the file size. The number this
+paragraph originally cited -- first query after a write costing 1.4 s at 20k rows,
+so the design stops being usable long before RAM runs out -- was measured before
+D-049 made `add()` extend the index instead of dirtying it. Re-run on the same
+synthetic shape it is now 15.1 / 14.7 ms (three runs, `bench/results/
+storage-probe.json`), and 3.1 ms on the 2,999-row snapshot. The warning survives
+only for the **open** path: 1.5 s at 20k rows, 499 ms at 3k, paid once per
+process. An agent that writes and then reads no longer meets the rebuild.
+
+The two corpora still do not convert cleanly -- the real store packs 102 index
+tokens per memory against the synthetic 34 -- so a resident extrapolation should
+be re-measured rather than scaled. **Reproduce:**
+`python -m bench.storage.probe --synth 20000 --json bench/results/storage-probe.json`
+(`--db <copy>` for the real store; never the live file).
 
 **An accounting gap, stated rather than smoothed.** D-042 reports 38.15 MB of
 index over 233,241 tokens (163.6 bytes per token) for the same store. This entry
