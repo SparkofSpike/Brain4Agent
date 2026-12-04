@@ -4,7 +4,7 @@ Why SQLite plus an in-memory index, rather than SQLite FTS5 alone:
 
 FTS5's tokeniser cannot be replaced from Python -- registering a custom tokeniser
 needs a C extension -- and the default `unicode61` treats a run of Han characters
-as a single token, so 媒体投稿 never matches a query for 投稿. The workaround used
+as a single token, so 婵帊缍嬮幎鏇狀焾 never matches a query for 閹舵洜顭? The workaround used
 elsewhere is to store pre-spaced text, which then has to be maintained by
 triggers and kept in step with every write.
 
@@ -50,7 +50,7 @@ def _tokenizers() -> tuple[Callable[[str], list[str]], Callable[[str], list[str]
 
     With jieba: index with bigrams *and* words, query with words minus
     interrogatives. Measured at hit@1 0.925 / MRR 0.940 for the tokeniser split
-    (bench/zh/indexing_probe.py), and 0.950 / 0.960 once 哪个/为什么/哪里 stop
+    (bench/zh/indexing_probe.py), and 0.950 / 0.960 once 閸濐亙閲?娑撹桨绮堟稊?閸濐亪鍣?stop
     steering the ranking (bench/zh/tuning_probe.py).
 
     The query side also drops English stopwords and folds English inflections
@@ -75,6 +75,21 @@ def _cached_tokenizers() -> tuple[Callable[[str], list[str]], Callable[[str], li
 # wrong (a whole file pasted in, a log dump) and a loud error beats a memory that
 # silently costs seconds per write.
 MAX_CONTENT_CHARS = 100_000
+
+# Below this store size the bulk-deletion guard stands down. It exists to stop a
+# large store from being emptied by one bad floor, and on a store of nine rows the
+# guard would only block the legitimate case of deleting one. The cliff it guards
+# against needs a corpus big enough to have uniform weights, which a fresh store
+# does not.
+MIN_ROWS_FOR_GUARD = 10
+
+# How much a retrieval raises a memory's reinforcement weight. One hit is worth
+# two decay passes at the shipped 0.95 factor, which is the whole point: without
+# a caller, ``reinforce`` never ran and the real store's 2999 rows all sat at the
+# default 0.5, so 45 decay passes dropped every row under the prune floor at once.
+# With retrieval reinforcing, the distinction decay has to make -- used versus
+# unused -- is one it can actually make (D-056).
+REINFORCE_DELTA = 0.03
 
 # How much the second and third best turns of a session add to its score. The
 # best turn leads; the next two carry the evidence that the question's words
@@ -271,10 +286,10 @@ class MemoryStore:
 
         store = MemoryStore("brain.db")
         sid = store.new_session()
-        store.add("中文查询搜不到记忆", session_id=sid, role="user")
-        store.add("根因在 keywords.py 第 443 行", session_id=sid, role="assistant")
+        store.add("娑擃厽鏋冮弻銉嚄閹兼粈绗夐崚鎷岊唶韫?, session_id=sid, role="user")
+        store.add("閺嶇懓娲滈崷?keywords.py 缁?443 鐞?, session_id=sid, role="assistant")
 
-        result = store.search("中文查询为什么搜不到")
+        result = store.search("娑擃厽鏋冮弻銉嚄娑撹桨绮堟稊鍫熸偝娑撳秴鍩?)
         for e in result.evidence:
             print(e.memory.content, e.coverage, e.missing_terms)
     """
@@ -313,6 +328,10 @@ class MemoryStore:
         self._data_version = 0
         self._extractor: Extractor | None = extractor
         self._extractor_resolved = extractor is not None
+        # Off by default: every published benchmark number was measured with
+        # retrieval not writing weight. Turn it on (CLI --reinforce, or the
+        # MCP server's BRAIN4AGENT_REINFORCE=1) when you intend to run decay.
+        self.reinforce_on_search = False
         self._reload()
 
     @property
@@ -930,7 +949,7 @@ class MemoryStore:
         self.add(assistant, session_id=sid, role="assistant", timestamp=ts)
         return sid
 
-    def reinforce(self, memory_id: str, *, delta: float = 0.03) -> float | None:
+    def reinforce(self, memory_id: str, *, delta: float = REINFORCE_DELTA) -> float | None:
         """Raise a memory's weight a little. Returns the new weight, or None.
 
         This is what `accesses` is for. Counting retrievals without letting them
@@ -951,8 +970,10 @@ class MemoryStore:
         self._patch(dc_replace(mem, weight=new_weight))
         return new_weight
 
-    def decay(self, *, factor: float = 0.95, floor: float = 0.0) -> int:
-        """Multiply every weight by ``factor``. Returns how many rows changed.
+    def decay(
+        self, *, factor: float = 0.95, floor: float = 0.0, protect_accessed: bool = True
+    ) -> int:
+        """Multiply weights by ``factor``. Returns how many rows changed.
 
         Explicit, not time-based. A time-based decay has to decide what "age"
         means for a memory written once and read fifty times, and nothing here
@@ -961,13 +982,31 @@ class MemoryStore:
 
         ``floor`` clamps the result so repeated passes cannot drive the whole
         corpus to zero and leave nothing worth keeping.
+
+        ``protect_accessed`` skips memories that a search has returned at least
+        once. This is the fix for a measured footgun, not a preference: with
+        uniform decay and the shipped defaults, 45 passes take a never-retrieved
+        row from 0.5 to 0.0497 -- below the default prune floor of 0.05 -- and 47
+        passes take a row *retrieved once* to 0.0476, also below it. A store whose
+        rows all sit at the default weight (because ``reinforce`` had no caller)
+        therefore loses everything at 45 passes and nothing at 44. Skipping rows
+        with ``accesses > 0`` breaks that cliff: the memory that was actually used
+        keeps its weight and never reaches the floor, so decay only has to
+        separate used from unused, which is the one distinction it can support.
+        Pass ``False`` to restore the old uniform behaviour.
+
+        A row protected here is not immune to ``prune(keep_sessions=N)``, which
+        forgets by write order and does not consult weight.
         """
         if not 0.0 < factor <= 1.0:
             raise ValueError(f"factor must be in (0, 1], got {factor}")
         self._ensure_fresh()
         changed = 0
+        accesses = self._accesses() if protect_accessed else {}
         with self._db:
             for mid, mem in self._by_id.items():
+                if protect_accessed and accesses.get(mid, 0) > 0:
+                    continue
                 new_weight = max(floor, mem.weight * factor)
                 if new_weight != mem.weight:
                     self._db.execute(
@@ -977,6 +1016,16 @@ class MemoryStore:
         if changed:
             self._refresh_weights()
         return changed
+
+    def _accesses(self) -> dict[str, int]:
+        """Access counts straight from the database, not the cached objects.
+
+        ``_annotate`` writes the count to SQLite and deliberately leaves the
+        in-memory copy stale (see its docstring), so ``_by_id`` cannot answer
+        this question after the first search of a process.
+        """
+        rows = self._db.execute("SELECT id, accesses FROM memories").fetchall()
+        return {mid: int(acc or 0) for mid, acc in rows}
 
     def _refresh_weights(self) -> None:
         """Re-read weights into memory without rebuilding the search index.
@@ -996,7 +1045,7 @@ class MemoryStore:
         Forgetting is part of the design, not an apology: a memory store that only
         grows degrades, because every old near-duplicate competes with the answer
         (D-020). Retention is by write order, on the assumption that a user's
-        recent work is what they ask about — a heuristic, and the simplest one
+        recent work is what they ask about 閳?a heuristic, and the simplest one
         that does not require scoring memories.
 
         Returns the number of sessions removed.
@@ -1019,7 +1068,9 @@ class MemoryStore:
         self._reload()
         return len(drop)
 
-    def prune_by_weight(self, *, floor: float = 0.05, dry_run: bool = False) -> int:
+    def prune_by_weight(
+        self, *, floor: float = 0.05, dry_run: bool = False, max_fraction: float = 0.5
+    ) -> int:
         """Delete memories whose weight has fallen below ``floor``.
 
         The counterpart to ``decay``. ``prune(keep_sessions=N)`` forgets by write
@@ -1033,12 +1084,33 @@ class MemoryStore:
         and this is the kind of operation that should be looked at once before it
         runs.
 
+        ``max_fraction`` refuses a deletion that would take more than this share
+        of the store, and is the second half of the same measured guard: a store
+        at uniform weight used to go from 0 deleted at 44 decay passes to *all*
+        deleted at 45, because every row fell below the floor at once. Refusing
+        the bulk case turns that from "silent total loss" into an error the
+        caller has to acknowledge. Raise it (up to 1.0) when deleting most of the
+        store is genuinely what you want. A ``dry_run`` never raises: reporting
+        that the next run would wipe the store is exactly what it is for.
+
+        The guard stands down below ``MIN_ROWS_FOR_GUARD`` rows, where the one
+        legitimate deletion is always a large fraction of a tiny store.
+
         Returns the number of memories (not sessions) removed or that would be.
         """
         self._ensure_fresh()
         victims = [mid for mid, mem in self._by_id.items() if mem.weight < floor]
+        total = len(self._by_id)
         if dry_run or not victims:
             return len(victims)
+        if total >= MIN_ROWS_FOR_GUARD and len(victims) > max_fraction * total:
+            raise ValueError(
+                f"refusing to delete {len(victims)} of {total} memories "
+                f"({len(victims) / total:.0%}), above max_fraction={max_fraction:.0%}; "
+                "decay with protect_accessed=True only drops never-retrieved rows, so "
+                "a set this large means the floor is wrong for this store. Run with "
+                "dry_run to see the count, or pass max_fraction=1.0 to override"
+            )
         with self._db:
             self._db.executemany("DELETE FROM memories WHERE id = ?", [(m,) for m in victims])
         self._reload()
@@ -1203,7 +1275,7 @@ class MemoryStore:
         # answers "does the store hold this word at all", which is a fact about
         # the whole corpus and not about any one instant. Folding the era in
         # there reported a future-dated memory as "the corpus has never contained
-        # 主库" -- telling the caller the concept was unknown when the truth was
+        # 娑撹绨? -- telling the caller the concept was unknown when the truth was
         # that it was unknown *then*. Same shape as the false refusals D-018
         # spent 27 abstentions to name, so the two questions get two inputs.
         if at is not None or believed_at is not None:
@@ -1285,7 +1357,7 @@ class MemoryStore:
 
         Max-only was the first implementation, and it undercounts a session whose
         question words landed in different turns. The Chinese temporal question
-        is the worked example: 第一版 matched one turn and 上限 another, so no
+        is the worked example: 缁楊兛绔撮悧?matched one turn and 娑撳﹪妾?another, so no
         single turn outscored an unrelated session that happened to contain a
         question word. Folding moved that question from rank 4 to 1 and the
         benchmark from MRR 0.9404 to 0.9600.
@@ -1343,6 +1415,14 @@ class MemoryStore:
         copy is left alone: updating it would mark the index dirty and rebuild on
         the next read, which costs far more than a stale counter on an object
         nothing ranks by yet.
+
+        Reinforcement is gated on ``reinforce_on_search``, which defaults to
+        False. Turning it on makes ``weight`` mean something -- a retrieved
+        memory rises 0.03 per hit, and ``decay`` can then tell used from unused.
+        Left off, `weight` stays at its default and weight-based pruning can only
+        distinguish nothing. The flag is off by default because it changes write
+        behaviour on the read path, and every published benchmark number was
+        measured with it off.
         """
         if not result.evidence:
             return result
@@ -1362,6 +1442,13 @@ class MemoryStore:
         ids = [((e.matched_memory_id or e.memory.id),) for e in result.evidence]
         with self._db:
             self._db.executemany("UPDATE memories SET accesses = accesses + 1 WHERE id = ?", ids)
+            if self.reinforce_on_search:
+                self._db.executemany(
+                    "UPDATE memories SET weight = MIN(1.0, weight + ?) WHERE id = ?",
+                    [(REINFORCE_DELTA, mid) for (mid,) in ids],
+                )
+        if self.reinforce_on_search:
+            self._refresh_weights()
         return dc_replace(result, evidence=enriched)
 
     def _with_refs(
@@ -1758,7 +1845,7 @@ class MemoryStore:
         # it believed last month must include it.
         self._patch(dc_replace(mem, superseded_by=None, valid_to=None, known_to=None))
         # Nothing here touches a memory's terms, so the index is already correct
-        # and the past “rebuild on next query” was pure waste -- 375.9 ms of it,
+        # and the past 閳ユ笧ebuild on next query閳?was pure waste -- 375.9 ms of it,
         # measured on 2930 rows (D-050). Visibility is restored by the chain
         # walk in ``search``, which reads ``_by_id``; that map is patched above.
         return True

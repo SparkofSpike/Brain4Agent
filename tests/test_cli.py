@@ -302,6 +302,12 @@ def _memory_id(out: str) -> str:
     return line.split(": ", 1)[1]
 
 
+def _turns(out: str) -> int:
+    """``stats`` pads its columns, so compare the value, not the spacing."""
+    line = next(ln for ln in out.splitlines() if ln.startswith("turns"))
+    return int(line.split()[1])
+
+
 def _add(
     db: Path,
     text: str,
@@ -490,3 +496,83 @@ def test_add_prints_the_memory_id(db: Path, capsys: pytest.CaptureFixture[str]) 
     out = capsys.readouterr().out
     assert "memory id: " in out
     assert len(_memory_id(out)) > 8
+
+
+def test_reinforce(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["--db", str(db), "add", "主库是 MySQL"]) == 0
+    mid = _memory_id(capsys.readouterr().out)
+
+    assert main(["--db", str(db), "reinforce", mid]) == 0
+    assert "weight 0.530" in capsys.readouterr().out
+
+
+def test_reinforce_unknown_id_is_an_error(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["--db", str(db), "reinforce", "nope"]) == 1
+    assert "no such memory" in capsys.readouterr().err
+
+
+def test_prune_by_weight_is_a_dry_run_by_default(
+    db: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The destructive half must require an explicit --apply.
+
+    This is the command whose default behaviour used to be "delete everything at
+    45 decay passes". A dry run that prints the count is the whole defence, so
+    the test asserts both the wording and that nothing was deleted.
+    """
+    main(["--db", str(db), "add", "低权重的一条"])
+    capsys.readouterr()
+    assert main(["--db", str(db), "decay", "--factor", "0.1", "--no-protect"]) == 0
+    capsys.readouterr()
+
+    assert main(["--db", str(db), "prune-by-weight", "--floor", "0.5"]) == 0
+    out = capsys.readouterr().out
+    assert "would remove 1" in out
+    assert "dry run" in out
+
+    main(["--db", str(db), "stats"])
+    assert _turns(capsys.readouterr().out) == 1
+
+    assert main(["--db", str(db), "prune-by-weight", "--floor", "0.5", "--apply"]) == 0
+    assert "removed 1" in capsys.readouterr().out
+    main(["--db", str(db), "stats"])
+    assert _turns(capsys.readouterr().out) == 0
+
+
+def test_prune_by_weight_refuses_the_bulk_case_without_force(
+    db: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """34 uniform rows all crossing the floor at once must be an error, not a wipe."""
+    for i in range(10):
+        main(["--db", str(db), "add", f"第 {i} 条"])
+    capsys.readouterr()
+    for _ in range(45):
+        assert main(["--db", str(db), "decay", "--no-protect"]) == 0
+    capsys.readouterr()
+
+    assert main(["--db", str(db), "prune-by-weight", "--apply"]) == 1
+    assert "refusing to delete" in capsys.readouterr().err
+    main(["--db", str(db), "stats"])
+    assert _turns(capsys.readouterr().out) == 10
+
+    # --force is the second acknowledgement, and it works.
+    assert main(["--db", str(db), "prune-by-weight", "--apply", "--force"]) == 0
+    main(["--db", str(db), "stats"])
+    assert _turns(capsys.readouterr().out) == 0
+
+
+def test_decay_skips_what_search_used(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Decay is where the dangerous asymmetry has to be broken."""
+    main(["--db", str(db), "add", "主库是 MySQL", "--session", "used"])
+    capsys.readouterr()
+    main(["--db", str(db), "add", "完全无关的内容", "--session", "unused"])
+    capsys.readouterr()
+
+    assert main(["--db", str(db), "search", "MySQL"]) == 0
+    capsys.readouterr()
+
+    assert main(["--db", str(db), "decay", "--factor", "0.5"]) == 0
+    out = capsys.readouterr().out
+    # One row decayed, one skipped -- and the message says which behaviour ran.
+    assert "decayed 1 of 2" in out
+    assert "used ones skipped" in out

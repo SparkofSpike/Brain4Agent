@@ -55,6 +55,8 @@ class TestHandshake:
             "b4a_ask",
             "b4a_session",
             "b4a_stats",
+            "b4a_reinforce",
+            "b4a_forget_decayed",
         }
 
     def test_every_tool_has_schema(self, server: Server) -> None:
@@ -335,6 +337,86 @@ class TestTools:
     def test_unknown_tool(self, server: Server) -> None:
         out = call(server, "no_such_tool", {})
         assert out["result"]["isError"] is True
+
+
+class TestForgettingThroughTools:
+    """The forgetting surface, which used to exist only as library methods.
+
+    The failure mode it has to rule out is the one measured on the real store:
+    decay every row uniformly, then prune at the default floor, and 45 passes
+    delete everything while 44 delete nothing. Every test here is about the
+    delete step refusing to be that.
+    """
+
+    @staticmethod
+    def _stored_id(reply: dict) -> str:
+        # "stored 1 memories (<id>) in session <sid>"; with several ids the
+        # paren group is comma-separated, so cut at ")" before splitting.
+        inner = text_of(reply).split("(", 1)[1].split(")", 1)[0]
+        return inner.split(",", 1)[0].strip()
+
+    def test_reinforce(self, server: Server) -> None:
+        mid = self._stored_id(call(server, "b4a_remember", {"content": "主库是 MySQL"}))
+        out = call(server, "b4a_reinforce", {"memory_id": mid})
+        assert json.loads(text_of(out))["weight"] == 0.53
+
+    def test_reinforce_unknown_id(self, server: Server) -> None:
+        out = call(server, "b4a_reinforce", {"memory_id": "nope"})
+        assert out["result"]["isError"] is True
+        assert "no such memory" in text_of(out)
+
+    def test_reinforce_rejects_empty_id(self, server: Server) -> None:
+        out = call(server, "b4a_reinforce", {"memory_id": ""})
+        assert out["result"]["isError"] is True
+
+    def test_forget_decayed_defaults_to_a_dry_run(self, server: Server) -> None:
+        """No ``apply`` means nothing is deleted, and the reply says so."""
+        call(server, "b4a_remember", {"content": "一条会被衰减的记忆"})
+        out = call(server, "b4a_forget_decayed", {"floor": 0.9, "decay": False})
+        payload = json.loads(text_of(out))
+        assert payload["would_delete"] == 1
+        assert "deleted" not in payload
+        assert len(server.store) == 1
+
+    def test_forget_decayed_applies(self, server: Server) -> None:
+        call(server, "b4a_remember", {"content": "一条会被衰减的记忆"})
+        out = call(server, "b4a_forget_decayed", {"floor": 0.9, "decay": False, "apply": True})
+        payload = json.loads(text_of(out))
+        assert payload["deleted"] == 1
+        assert len(server.store) == 0
+
+    def test_forget_decayed_refuses_to_empty_the_store(self, server: Server) -> None:
+        """Decay keeps used memories, so a uniform wipe is evidence of a bad floor.
+
+        The guard only stands up at MIN_ROWS_FOR_GUARD rows, so this has to build
+        a store at least that big -- a three-row fixture would test the exemption
+        instead of the guard.
+        """
+        for i in range(12):
+            call(server, "b4a_remember", {"content": f"第 {i} 条普通记忆"})
+        out = call(
+            server,
+            "b4a_forget_decayed",
+            {"floor": 0.9, "decay": False, "apply": True},
+        )
+        assert out["result"]["isError"] is True
+        assert "refusing to delete" in text_of(out)
+        assert len(server.store) == 12
+
+    def test_forget_decayed_skips_what_search_used(self, server: Server) -> None:
+        """45 passes with ``apply`` is the real path, not a dry run.
+
+        The store is one row, so the bulk guard's small-sample exemption is what
+        lets the delete run at all -- which is the point: if ``protect_accessed``
+        were off, this row falls below 0.05 at pass 45 and gets deleted, exactly
+        the wipe the guard exists to prevent.
+        """
+        call(server, "b4a_remember", {"content": "主库是 MySQL"})
+        call(server, "b4a_recall", {"query": "MySQL"})
+        # 45 passes is the number that wiped the real store; here it must not.
+        for _ in range(45):
+            call(server, "b4a_forget_decayed", {"decay": True, "floor": 0.05, "apply": True})
+        assert len(server.store) == 1
 
 
 class TestBitemporalThroughTools:

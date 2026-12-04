@@ -263,6 +263,38 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Counts: turns stored, sessions, distinct index terms.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "b4a_reinforce",
+        "description": (
+            "Raise one memory's reinforcement weight by one step. Retrieval already "
+            "does this when reinforcement is enabled; call it when you know a memory "
+            "was useful and want it to survive decay."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"memory_id": {"type": "string"}},
+            "required": ["memory_id"],
+        },
+    },
+    {
+        "name": "b4a_forget_decayed",
+        "description": (
+            "Decay weights (skipping memories retrieval has used), then report or "
+            "delete the ones that fell below a floor. Dry run by default: pass "
+            "apply=true to delete. Refuses to delete more than max_fraction of the "
+            "store, which is the guard against emptying it by accident."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "factor": {"type": "number", "default": 0.95},
+                "floor": {"type": "number", "default": 0.05},
+                "apply": {"type": "boolean", "default": False},
+                "max_fraction": {"type": "number", "default": 0.5},
+                "decay": {"type": "boolean", "default": True},
+            },
+        },
+    },
 ]
 
 
@@ -277,6 +309,11 @@ class Server:
     def __init__(self, db_path: Path | None = None) -> None:
         self.store = MemoryStore(db_path or default_db())
         self.project = os.environ.get("BRAIN4AGENT_PROJECT") or None
+        # Retrieval reinforcing weight is a change to the read path, so it is
+        # opt-in here too. ``BRAIN4AGENT_REINFORCE=1`` turns it on for the whole
+        # server; ``b4a_forget_decayed`` assumes it, because a store where only
+        # ``b4a_reinforce`` ever raised a weight has very few such rows.
+        self.store.reinforce_on_search = os.environ.get("BRAIN4AGENT_REINFORCE") == "1"
 
     # -- protocol ----------------------------------------------------------
 
@@ -339,6 +376,10 @@ class Server:
             return _text(
                 f"turns {st['turns']}, sessions {st['sessions']}, terms {st['index_terms']}"
             )
+        if name == "b4a_reinforce":
+            return self._reinforce(args)
+        if name == "b4a_forget_decayed":
+            return self._forget_decayed(args)
         raise _ToolError(f"unknown tool: {name}")
 
     # -- tools -------------------------------------------------------------
@@ -443,6 +484,45 @@ class Server:
         if not self.store.unsupersede(old_id):
             raise _ToolError("old_id must identify a superseded memory")
         return _text(json.dumps({"old_id": old_id, "superseded_by": None}))
+
+    def _reinforce(self, args: dict[str, Any]) -> dict[str, Any]:
+        mid = _arg_str(args, "memory_id")
+        if not mid:
+            raise _ToolError("memory_id must not be empty")
+        weight = self.store.reinforce(mid)
+        if weight is None:
+            raise _ToolError(f"no such memory: {mid}")
+        return _text(json.dumps({"memory_id": mid, "weight": round(weight, 3)}))
+
+    def _forget_decayed(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Decay, then count or delete. One tool because the two steps are one act.
+
+        Separating them at the protocol level would let a caller decay in one
+        session and prune in another and never see the count that made the second
+        step safe. ``apply`` defaults to false for the same reason the CLI does:
+        the destructive half of this is irreversible.
+        """
+        factor = _arg_float(args, "factor", 0.95)
+        floor = _arg_float(args, "floor", 0.05)
+        apply = _arg_bool(args, "apply", False)
+        max_fraction = _arg_float(args, "max_fraction", 0.5)
+        decay = _arg_bool(args, "decay", True)
+        decayed = self.store.decay(factor=factor) if decay else 0
+        try:
+            victims = self.store.prune_by_weight(
+                floor=floor, dry_run=not apply, max_fraction=max_fraction
+            )
+        except ValueError as exc:
+            raise _ToolError(str(exc)) from exc
+        return _text(
+            json.dumps(
+                {
+                    "decayed": decayed,
+                    "deleted" if apply else "would_delete": victims,
+                    "total": self.store.stats()["turns"],
+                }
+            )
+        )
 
     def _evidence_row(self, evidence: Any) -> dict[str, Any]:
         """One result row, with the metadata a caller needs to judge it.
@@ -620,6 +700,21 @@ def _arg_int(args: dict[str, Any], key: str, default: int) -> int:
     value = args.get(key, default)
     if isinstance(value, bool) or not isinstance(value, int):
         raise _ToolError(f"'{key}' must be an integer, got {type(value).__name__}")
+    return value
+
+
+def _arg_float(args: dict[str, Any], key: str, default: float) -> float:
+    """Numeric argument. An ``int`` is fine; a string is not."""
+    value = args.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _ToolError(f"'{key}' must be a number, got {type(value).__name__}")
+    return float(value)
+
+
+def _arg_bool(args: dict[str, Any], key: str, default: bool) -> bool:
+    value = args.get(key, default)
+    if not isinstance(value, bool):
+        raise _ToolError(f"'{key}' must be a boolean, got {type(value).__name__}")
     return value
 
 

@@ -368,6 +368,77 @@ def cmd_forget(args: argparse.Namespace) -> int:
         store.close()
 
 
+def cmd_reinforce(args: argparse.Namespace) -> int:
+    """Raise one memory's weight, the manual counterpart to retrieval's own.
+
+    Exit 1 on an unknown id, matching ``forget``: the caller named a row and it
+    is not there.
+    """
+    store = _open(args)
+    try:
+        weight = store.reinforce(args.memory)
+        if weight is None:
+            print(f"no such memory: {args.memory}", file=sys.stderr)
+            return 1
+        print(f"{args.memory} weight {weight:.3f}")
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_decay(args: argparse.Namespace) -> int:
+    """Decay weights, skipping memories retrieval has actually used.
+
+    Nothing is deleted here -- this only lowers weights, and ``prune-by-weight``
+    is the separate, guarded step that acts on them. The split is deliberate:
+    decaying is reversible by reinforcing, deleting is not.
+    """
+    store = _open(args)
+    try:
+        changed = store.decay(
+            factor=args.factor,
+            floor=args.floor,
+            protect_accessed=not args.no_protect,
+        )
+        print(
+            f"decayed {changed} of {store.stats()['turns']} memories "
+            f"by {args.factor}" + ("" if args.no_protect else ", used ones skipped")
+        )
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_prune_by_weight(args: argparse.Namespace) -> int:
+    """Delete weight-decayed memories, refusing to wipe the store by accident.
+
+    Dry run by default. Deleting is irreversible and this command exists to
+    forget a little, not to empty a database -- the measured failure mode was
+    exactly that, all rows at default weight dropping below the floor at once.
+    ``--apply`` is the acknowledgement that you looked at the count first.
+
+    ``--force`` is the second, separate acknowledgement: it lifts the
+    bulk-deletion guard, so taking most of the store is allowed when you mean it.
+    """
+    store = _open(args)
+    try:
+        try:
+            removed = store.prune_by_weight(
+                floor=args.floor,
+                dry_run=not args.apply,
+                max_fraction=1.0 if args.force else 0.5,
+            )
+        except ValueError as exc:
+            return _bad_value(exc)
+        verb = "would remove" if not args.apply else "removed"
+        print(f"{verb} {removed} memories below weight {args.floor}")
+        if not args.apply:
+            print("(dry run -- pass --apply to delete)")
+        return 0
+    finally:
+        store.close()
+
+
 def cmd_supersede(args: argparse.Namespace) -> int:
     """Close ``old``'s window and point it at ``new``.
 
@@ -573,6 +644,34 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     sp.set_defaults(func=cmd_supersede)
+
+    rf = sub.add_parser("reinforce", help="raise one memory's reinforcement weight")
+    rf.add_argument("memory", metavar="MEMORY_ID")
+    rf.set_defaults(func=cmd_reinforce)
+
+    dc = sub.add_parser("decay", help="lower weights, skipping memory retrieval has used")
+    dc.add_argument("--factor", type=float, default=0.95, help="multiply every weight by this")
+    dc.add_argument("--floor", type=float, default=0.0, help="never decay below this")
+    dc.add_argument(
+        "--no-protect",
+        dest="no_protect",
+        action="store_true",
+        help="also decay memories a search has returned (the old uniform behaviour)",
+    )
+    dc.set_defaults(func=cmd_decay)
+
+    pw = sub.add_parser(
+        "prune-by-weight",
+        help="delete memories that decayed below a weight (dry run unless --apply)",
+    )
+    pw.add_argument("--floor", type=float, default=0.05)
+    pw.add_argument("--apply", action="store_true", help="actually delete, not just count")
+    pw.add_argument(
+        "--force",
+        action="store_true",
+        help="allow deleting more than half the store (lifts the bulk guard)",
+    )
+    pw.set_defaults(func=cmd_prune_by_weight)
 
     us = sub.add_parser("unsupersede", help="undo a supersession, reopening the window")
     us.add_argument("memory", metavar="MEMORY_ID")

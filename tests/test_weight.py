@@ -98,6 +98,81 @@ class TestPruneByWeight:
             assert s.prune_by_weight(floor=0.2) == 0
             assert s.memory(mid) is not None
 
+    def test_refuses_to_empty_the_store(self, tmp_path: Path) -> None:
+        """The measured footgun, pinned.
+
+        With uniform decay and no reinforcement, 45 passes drop every row at the
+        default weight from 0.5 to 0.0497 -- below the 0.05 floor -- so the naive
+        pair of calls deletes *the whole store* in one step, and 44 passes delete
+        nothing. That cliff is what this guard exists to turn into an error.
+        """
+        with MemoryStore(tmp_path / "p.db") as s:
+            for i in range(10):
+                s.add(f"第 {i} 条", importance=0.5)
+            for _ in range(45):
+                s.decay(factor=0.95, protect_accessed=False)
+            with pytest.raises(ValueError, match="refusing to delete"):
+                s.prune_by_weight(floor=0.05)
+            assert s.stats()["turns"] == 10  # still all there
+
+    def test_dry_run_reports_the_bulk_case_without_raising(self, tmp_path: Path) -> None:
+        """A dry run must be able to *warn* about a wipe, or it is useless."""
+        with MemoryStore(tmp_path / "p.db") as s:
+            for i in range(10):
+                s.add(f"第 {i} 条", importance=0.5)
+            for _ in range(45):
+                s.decay(factor=0.95, protect_accessed=False)
+            assert s.prune_by_weight(floor=0.05, dry_run=True) == 10
+            assert s.stats()["turns"] == 10
+
+    def test_max_fraction_one_is_the_override(self, tmp_path: Path) -> None:
+        with MemoryStore(tmp_path / "p.db") as s:
+            for i in range(10):
+                s.add(f"第 {i} 条", importance=0.5)
+            for _ in range(45):
+                s.decay(factor=0.95, protect_accessed=False)
+            assert s.prune_by_weight(floor=0.05, max_fraction=1.0) == 10
+
+
+class TestDecayProtectsAccessed:
+    def test_used_memory_does_not_decay(self, tmp_path: Path) -> None:
+        """The real store's shape: every row at default weight, so decay alone
+        has no signal to work with. Usage is the signal, and it has to survive."""
+        with MemoryStore(tmp_path / "d.db") as s:
+            used = s.add("主库是 MySQL", session_id="used")
+            unused = s.add("完全无关的内容", session_id="unused")
+            s.search("MySQL")
+            for _ in range(50):
+                s.decay(factor=0.95)
+            assert s.memory(used).weight == pytest.approx(0.5)  # type: ignore[union-attr]
+            assert s.memory(unused).weight < 0.05  # type: ignore[union-attr]
+            # And the guard leaves the used one alone: 1 of 2 is under the half.
+            assert s.prune_by_weight(floor=0.05) == 1
+            assert s.memory(used) is not None
+
+    def test_no_protect_restores_uniform_decay(self, tmp_path: Path) -> None:
+        with MemoryStore(tmp_path / "d.db") as s:
+            mid = s.add("主库是 MySQL")
+            s.search("MySQL")
+            s.decay(factor=0.5, protect_accessed=False)
+            assert s.memory(mid).weight == pytest.approx(0.25)  # type: ignore[union-attr]
+
+
+class TestReinforceOnSearch:
+    def test_off_by_default(self, tmp_path: Path) -> None:
+        """Every published benchmark number was measured with this off."""
+        with MemoryStore(tmp_path / "s.db") as s:
+            mid = s.add("主库是 MySQL")
+            s.search("MySQL")
+            assert s.memory(mid).weight == pytest.approx(0.5)  # type: ignore[union-attr]
+
+    def test_on_search_raises_weight(self, tmp_path: Path) -> None:
+        with MemoryStore(tmp_path / "s.db") as s:
+            s.reinforce_on_search = True
+            mid = s.add("主库是 MySQL")
+            s.search("MySQL")
+            assert s.memory(mid).weight == pytest.approx(0.53)  # type: ignore[union-attr]
+
 
 class TestWeightBlend:
     def test_zero_is_a_no_op(self, tmp_path: Path) -> None:

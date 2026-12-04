@@ -4049,3 +4049,71 @@ the product layer, and the second is what a user experiences.
 not reproduced here: they contain account credentials archaeology and belong to
 the user, not the repository.
 
+## D-056 Forgetting ships with three guards, because the honest version wipes the store
+
+**Context.** D-055 ended with a fork: wire `reinforce`/`decay`/`prune_by_weight`
+into the product surface, or leave the weight machinery unreachable. Wiring it
+without a guard ships the position D-055 measured -- 45 decay passes at the
+default floor delete every row of a store where `reinforce` never ran, and 44
+delete none. The user's constraint was blunt and correct: the forgetting feature
+must not empty the library.
+
+**Decision.** Three changes, each aimed at one measured failure, and the
+destructive step is refused rather than merely documented.
+
+1. **`decay` skips memories a search has returned (`protect_accessed=True`).**
+   `_accesses()` reads the count straight from SQLite because `_annotate`
+   deliberately does not touch the in-memory copy, so an in-memory read would see
+   zero for every row. With the skip on, the 45-pass cliff disappears: a
+   retrieved row keeps its weight, so the only row decay can drive below the floor
+   is one nothing ever looked at. That is the one distinction the weight can
+   actually support. `protect_accessed=False` restores the old uniform behaviour
+   for anyone reproducing D-055.
+2. **`prune_by_weight(max_fraction=0.5)` refuses a bulk deletion.** Deleting more
+   than half the store in one call now raises `ValueError` naming the count and
+   the floor, instead of succeeding. A uniform store cannot reach that state
+   through decay anymore (guard 1), so a bulk hit is evidence of a wrong floor, and
+   the caller has to say so explicitly by raising `max_fraction` (CLI `--force`).
+   `dry_run` never raises -- reporting that the next run *would* wipe the store is
+   what a dry run is for.
+3. **`reinforce` now runs on the retrieval path, behind `BRAIN4AGENT_REINFORCE=1`.**
+   Without a caller, weight only ever goes down, which is why the live store sits
+   at a uniform 0.5. `_annotate` raises weight by `REINFORCE_DELTA = 0.03` in the
+   same transaction as the access count. It defaults **off** for one reason: every
+   published benchmark number was measured with it off, and turning it on changes
+   weights under the benchmarks' feet. The flag is the honest position -- the
+   capability exists, the published numbers are not silently redefined.
+
+**The small-store exemption.** The guard stands down below
+`MIN_ROWS_FOR_GUARD = 10` rows. Without it, the one legitimate deletion on a
+two-row store is 50% and gets refused, which makes the feature unusable exactly
+where a user first tries it. The cliff the guard exists for needs a corpus large
+enough to have uniform weights; a fresh store does not have one. This was found
+by a test, not by reasoning: `test_prune_by_weight_is_a_dry_run_by_default` went
+red with `refusing to delete 1 of 1 memories (100%)`.
+
+**Why `max_fraction` and not a confirmation prompt.** The library has no terminal.
+MCP tools have no second turn. A prompt would exist in the CLI and nowhere else,
+so the guard lives where every caller passes through -- the store method -- and
+the CLI's `--force` is the acknowledgement. `apply`/`--apply` defaults to false
+everywhere for the same reason: the destructive half is irreversible.
+
+**Evidence that the guards are reachable by tests, not just present.** Each guard
+was reverted and the new tests re-run: removing the `MIN_ROWS_FOR_GUARD` exemption
+reddens `test_forget_decayed_applies` (a one-row store cannot delete one row);
+removing the `max_fraction` check reddens
+`test_forget_decayed_refuses_to_empty_the_store` (12 rows, all deleted, no error);
+removing the `protect_accessed` skip reddens
+`test_forget_decayed_skips_what_search_used` (the retrieved row is gone after 45
+passes with `apply`). The third test originally passed without `apply` -- it was
+only dry-running and could not have deleted anything, which is the D-042 lesson
+again: a green test that never reaches the code it claims to test.
+
+**What this does not establish.** No retrieval-quality number moved: guard 3 is
+off in every benchmark run, and guards 1-2 are write-path only. The CLI/MCP
+surface now exists, but "the agent's memory gets better over time" is still
+unmeasured -- there is no A/B on a store with a real access history, because the
+live store's history is one of uniform zeroes (D-055). That experiment needs a
+store that has run with `BRAIN4AGENT_REINFORCE=1` for long enough to have a
+distribution, which no store has yet.
+
