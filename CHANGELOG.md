@@ -29,10 +29,10 @@ a write from 408.1 ms to 16.3 ms.
   the fact was true) and `known_from` (when this store started believing it);
   `search(...)` takes `as_of`, `known_as_of`, or both, and both means the answer
   must have been true *and* believed at that instant. Every window is half-open.
-  Through MCP: `b4a_add`, `b4a_remember`, `b4a_supersede` and `b4a_recall` carry
-  `known_from` / `known_to` / `known_as_of`, and recall rows report all four
-  timestamps so a backdated row cannot pass for one that was always known
-  (D-047, D-054).
+  Through MCP: `b4a_remember` takes `valid_from` / `known_from`, `b4a_supersede`
+  takes `valid_to` / `known_to`, and `b4a_recall` takes `as_of` / `known_as_of`;
+  recall rows report all four timestamps so a backdated row cannot pass for one
+  that was always known (D-047, D-054).
 - `supersede` closes the validity window at the replacement's `valid_from` and
   the transaction window at the replacement's `known_from`, because hearing
   about a change is a separate event from the change. `--known-to` overrides it,

@@ -88,11 +88,16 @@ Seven tools:
 
 - **`b4a_remember`** — store one turn; returns a session id. Pass `session_id`
   to append to an existing conversation. Store raw text by default:
-  `distil=true` costs a model call and measured *worse* for retrieval.
+  `distil=true` costs a model call and measured *worse* for retrieval. `valid_from`
+  says when the fact became true, `known_from` when you learned it; omit both to
+  open the window now.
 - **`b4a_recall`** — search; returns ranked sessions with `coverage`,
   `corpus_missing`, per-session `missing_terms`, `term_frequencies`,
-  `related_terms`, plus the matched turn's `tags`, `kind` and `created_at`.
-  `top_k` defaults to 3, maximum 20.
+  `related_terms`, plus the matched turn's `tags`, `kind`, `created_at` and the
+  four timestamps (`valid_from`, `valid_to`, `known_from`, `known_to`).
+  `top_k` defaults to 3, maximum 20. Pass `as_of` to ask how the world stood at
+  an instant, `known_as_of` to ask what the store believed then, or both to
+  require true *and* already known.
 - **`b4a_ask`** — retrieve and answer in one step. Needs
   `BRAIN4AGENT_LLM_KEY`; without it the tool says no model is configured rather
   than guessing. Use `b4a_recall` when you want the evidence.
@@ -103,7 +108,10 @@ Seven tools:
   `superseded_by`. Use memory IDs, not session IDs. History stays readable;
   recall follows the replacement. Only mark a replacement the caller identifies.
   The replacement inherits the old memory's tags, so a correction stays reachable
-  from the scope the original was filed under.
+  from the scope the original was filed under. `valid_to` closes the old validity
+  window (default: the replacement's `valid_from`), `known_to` the transaction
+  window (default: the replacement's `known_from`) — set them explicitly when the
+  fact changed earlier than the note was written.
 - **`b4a_unsupersede`** — undo that link, given `old_id`. Use when the correction
   was wrong or premature. Restores what recall returns; it does not retract the
   vocabulary the replacement inherited, which is a one-way merge.
@@ -165,6 +173,28 @@ Two absence signals, different meanings. Do not conflate them:
 Read the top three or five, not only the first. Scores are for ordering inside
 one result; their magnitude means nothing across queries.
 
+### Two dates per fact, not one
+
+A memory carries two windows, both half-open. `[valid_from, valid_to)` says when
+the fact was true. `[known_from, known_to)` says when this store believed it.
+A fact can stop being true months before anyone hears about it, and collapsing
+the two axes is how a backdated row passes for one that was always known.
+
+- `add "..." --valid-from 2026-01-15` records a fact that was already true when
+  you learned it. A memory whose window has not opened yet is invisible to
+  recall, which is what lets you file something under its real date.
+- `add "..." --known-from 2026-02-01` records that you only learned it then.
+- `search "..." --as-of 2026-03-01` answers as the world stood then: only
+  memories whose validity window covers that instant come back.
+- `search "..." --known-as-of 2026-03-01` answers what the store believed then,
+  true or not. Pass both to require that it was true *and* already known.
+- Recall rows report all four timestamps, so you can tell which filter kept or
+  dropped a row.
+
+An empty dated result names the cause it actually had, and the three are not the
+same answer: absent from the whole corpus, not true in that era, or not believed
+yet. Report which one it was rather than saying "no record".
+
 ## Where it stops being useful
 
 These are measured limits, not disclaimers. Plan around them.
@@ -182,6 +212,9 @@ These are measured limits, not disclaimers. Plan around them.
   did we do last week". Retrieve sessions and read them.
 - **No forgetting policy.** `prune --keep N` is recency-based size control, not
   consolidation. Old memories do not fade on their own.
+- **No graph beyond one hop.** `refs` links memories, and the link is not
+  traversed at query time. A chain of "A caused B caused C" is not followable
+  in one search (D-024).
 - **Do not run two memory servers in the same agent.** Measured: with two
   loaded, an agent queried the wrong one and reported "no record of this" while
   the answer sat in the other. One memory server per agent.
@@ -198,8 +231,15 @@ brain4agent --db brain.db exchange "user asked" "assistant answered"
 # store a single turn
 brain4agent --db brain.db add "content" --session <id> --role user
 
+# a fact that was true before you learned it, and that you learned later
+brain4agent --db brain.db add "the staging host moved" --valid-from 2026-01-15 \
+    --known-from 2026-02-01
+
 # search
 brain4agent --db brain.db search "query" -k 3 --tag scope:code
+
+# how the world stood then, and what the store believed then
+brain4agent --db brain.db search "query" --as-of 2026-03-01 --known-as-of 2026-03-01
 
 # inject relevant memory into a prompt: reads stdin, prints nothing when empty
 brain4agent --db brain.db recall-context -k 3 < prompt.txt

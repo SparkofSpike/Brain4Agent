@@ -31,7 +31,8 @@ python -c "import brain4agent; print(brain4agent.__version__)"
 pip install -e ".[precise]"
 ```
 
-`precise` extra 会带上 jieba 词典，检索 hit@1 从 0.825 提到 0.925。
+`precise` extra 会带上 jieba 词典，检索 hit@1 从 0.875 提到 0.950（屏蔽 jieba
+实测 0.8750，装齐后 0.9500）。
 不装也能用，只是精度低一些。
 
 ## 命令
@@ -46,8 +47,15 @@ brain4agent --db <db> exchange "用户问的" "assistant 答的"
 # 存单条
 brain4agent --db <db> add "内容" --session <id> --role user
 
+# 存一个「早于你得知时点」就成立的事实（--known-from 记你何时才知道）
+brain4agent --db <db> add "staging 换了机器" --valid-from 2026-01-15 \
+    --known-from 2026-02-01
+
 # 检索（-k 返回几个会话）
 brain4agent --db <db> search "查询" -k 3
+
+# 按时间问：那一刻世界是什么样，那一刻库里相信什么
+brain4agent --db <db> search "查询" --as-of 2026-03-01 --known-as-of 2026-03-01
 
 # 主动回忆：读 stdin 的提示词，输出可直接注入上下文的相关记忆
 # 没有相关内容时**什么都不输出**——这是常态，不要把它当失败
@@ -95,8 +103,18 @@ brain4agent --db <db> import conversations.jsonl
 
 ## 供 agent 直接调用（MCP）
 
-不需要 CLI 时可以配成 MCP server，工具名为 `b4a_remember` / `b4a_recall` /
-`b4a_session` / `b4a_stats`：
+不需要 CLI 时可以配成 MCP server，一共七个工具：
+
+- `b4a_remember` —— 存一轮对话，返回 session id；`valid_from` / `known_from`
+  分别是「何时为真」与「何时得知」。
+- `b4a_recall` —— 检索；`as_of` 问那一刻是否成立，`known_as_of` 问那一刻
+  是否已被相信，两者同时给出则要求既为真、也已被知道。
+- `b4a_ask` —— 检索并直接作答，要 `BRAIN4AGENT_LLM_KEY`，没配就明说没模型。
+- `b4a_session` —— 按 id 读一整条会话。
+- `b4a_supersede` —— 把一个旧记忆指向它的更正；`valid_to` / `known_to` 可在
+  事实比记录更早改变时显式指定。
+- `b4a_unsupersede` —— 撤销那条替代链接。
+- `b4a_stats` —— 轮/会话/词计数，用来确认连的是哪个文件。
 
 ```json
 {"mcpServers": {"brain4agent": {

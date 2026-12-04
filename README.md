@@ -521,9 +521,9 @@ multi-retriever fusion, a recall scheduler, time-decayed forgetting,
 query-time traversal across `refs`.
 
 **Measured and rejected:** query-time graph traversal (D-024), write-time
-extraction (D-023), chunking LoCoMo sessions for retrieval, running LongMemEval
-on the store's own tokenisers (D-037), chunking LoCoMo sessions (D-037),
-minimum-span and early-position re-ranks (D-042).
+extraction (D-023), chunking LoCoMo sessions for retrieval (D-037), running
+LongMemEval on the store's own tokenisers (D-037), minimum-span and
+early-position re-ranks (D-042).
 
 Release history is in [CHANGELOG.md](CHANGELOG.md). The
 [decision log](docs/decisions.md) records 54 entries; the
