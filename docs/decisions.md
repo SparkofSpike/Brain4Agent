@@ -4247,3 +4247,64 @@ matches no pattern still passes; this fixes the exemption mechanism, not the
 detector. `.git/hooks/pre-commit` still is not distributed by cloning and is
 still bypassed by `--no-verify` -- CI is now the backstop, which is why the
 CI step matters more than the local hook.
+
+## D-059 The proactive-recall hook was silent because it was broken, not because it had nothing to say
+
+**Context.** `integrations/hooks/recall-before-prompt.ps1` is the only shipped
+way to make recall *proactive*. MCP is pull-only: a server cannot volunteer a
+memory, so an agent sees one only when it decides to ask. The hook closes that
+gap by running before the prompt reaches the model.
+
+It read the prompt with `[Console]::In.ReadToEnd()`. Under the invocation its
+own README shows -- `$prompt | powershell -File hook.ps1` -- that returns the
+empty string. Measured on PowerShell 5.1: length 0 on every prompt. The script
+then hit its own `if (-not $prompt) { exit 0 }` guard and exited.
+
+**Why nobody noticed.** The hook's contract is *silent when nothing is
+relevant*, and silence is the common case. A hook that cannot read its input
+produces byte-for-byte the same output as a hook that read it, found nothing,
+and correctly said nothing. There was no test, no log line distinguishing the
+two, and the README described the behaviour as working. An ASCII prompt would
+have worked if the guard had let it through -- the failure was universal, not
+CJK-only, which is why the encoding notes already in the file did not help.
+
+**Decision.** Read the raw standard-input stream:
+
+```powershell
+$stdin = [System.IO.StreamReader]::new(
+    [System.Console]::OpenStandardInput(),
+    [System.Text.Encoding]::UTF8
+)
+$prompt = $stdin.ReadToEnd()
+```
+
+Two other candidates were measured and both fail: `$input` / `Out-String` yields
+the prompt with every CJK character already replaced by `?`
+(`部署目录在哪` → `3f-3f-3f-3f-3f-3f`, unrecoverable), and `[Console]::In` is
+the empty string that caused this.
+
+**The part the script cannot fix.** The caller -> script hop is outside the
+script. When the calling PowerShell's `$OutputEncoding` is ANSI, PowerShell
+replaces CJK characters while filling the pipe, before any script code runs.
+Measured: with the caller setting UTF-8 the hook receives the exact bytes
+`e9-83-a8 e7-bd-b2 ...`; without it, `3f-3f-3f-3f-3f-3f`. So the README now
+shows the two lines the caller must set, the script sets the same encoding for
+its own hop to Python, and it exits early on U+FFFD rather than searching a
+corrupted prompt. This is a documented limit of PowerShell-to-PowerShell
+piping, not a bug to retry.
+
+**Evidence.** End to end on a store holding one memory about `/opt/demo-app`:
+the Chinese prompt `部署目录在哪` now returns the excerpt; before the fix it
+returned nothing. An unrelated prompt (`quantum chromodynamics`) is still
+silent, and a missing database still exits 0 without output.
+
+The regression test that matters is `test_chinese_prompt_reaches_the_store`.
+Reverting to `[Console]::In.ReadToEnd()` reddens it, while
+`test_ascii_prompt_still_works` stays green -- the asymmetry is the whole
+reason this survived. The test invokes a child `powershell -File`, not `&` in
+process, because only the child form has the real pipe.
+
+**What this does not establish.** Whether the hook helps an agent is still
+unmeasured; proving it would need a task where the prompt alone lacks context
+that the store has. The hook now does what its documentation says, which is a
+lower bar than "proactive recall works" and the only one this change clears.
