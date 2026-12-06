@@ -6,6 +6,26 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `stats` (CLI and `b4a_stats`) reports how many memories are archived, printed
+  only when non-zero. A store that counted live rows alone read as empty after a
+  prune while the tombstones were still on disk (D-061).
+
+- The graveyard is capped at 1000 tombstones and expires the oldest first. Both
+  size-derived ceilings failed a measurement: a cap on the current live count
+  collapses exactly when the archive fills, and a cap on the historical maximum
+  grows with the archive it is meant to bound (D-061).
+
+### Fixed
+
+- `grave` reported the *oldest* deletion in a batch as the newest. One prune
+  stamps every tombstone with the same second, so ordering fell back to a
+  sequence column that was written in the caller's session order -- which `prune`
+  builds newest-first. Tombstones are now inserted in the source table's write
+  order, and `seq` is an AUTOINCREMENT key so a deleted-and-rearchived row always
+  sorts last (D-061).
+
 ## [0.3.0] - 2026-12-06
 
 ### Fixed

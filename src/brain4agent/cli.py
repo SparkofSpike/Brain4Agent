@@ -363,6 +363,8 @@ def cmd_stats(args: argparse.Namespace) -> int:
         print(f"turns    {st['turns']}")
         print(f"sessions {st['sessions']}")
         print(f"terms    {st['index_terms']}")
+        if st["graveyard"]:
+            print(f"archived {st['graveyard']}  (deleted, see `grave`; restore with `restore`)")
         print(f"db       {args.db}")
         return 0
     finally:

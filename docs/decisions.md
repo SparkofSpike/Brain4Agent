@@ -4373,3 +4373,67 @@ No retrieval number moved. hit@1 0.9500 / MRR 0.9613 (Chinese), LoCoMo 0.7054 /
 0.7921, PMB 42/43 and 74/77 -- identical to the baseline. The change adds a
 table and a write inside an existing transaction; it does not touch the index,
 the tokenizer or the scoring path.
+
+## D-061 The graveyard needed a ceiling and an honest clock
+
+**Context.** D-060 made every delete reversible by archiving the row first. Two
+problems showed up as soon as it was used rather than tested, and both were
+found by measuring, not by reading the code.
+
+**First: nothing bounded the archive.** A `prune` of 200 rows left 190
+tombstones and the store kept every one. That is not a feature, it is the same
+bytes moved sideways, and a user who prunes on a schedule pays for it forever.
+
+**Second: `stats` did not mention them.** Delete two memories and the CLI said
+`turns 0 / sessions 0` with no hint that the desk drawer was full. A store that
+counts only live rows reads as empty while the disk disagrees.
+
+**Decision on the cap.** A fixed `GRAVEYARD_CAP = 1000`, expiring oldest first.
+Two other formulas were implemented and both were wrong in a way that only a
+measurement revealed:
+
+- *A multiple of the current live count.* Prune 100 rows down to 1 and the cap
+  becomes `max(2, 10) = 10`, so 89 of the tombstones the prune just made are
+  immediately expired -- the undo D-060 exists for is refused exactly when it is
+  needed. Measured, not assumed.
+- *A multiple of the high-water mark.* This looks like the fix and is worse: each
+  prune raises the mark, the mark raises the cap, and nothing ever expires.
+  Measured over three rounds: 100 rows -> 99 tombstones -> cap 200 -> 199
+  tombstones -> cap 602. The ceiling chased the archive.
+
+A constant has no such failure mode. 1000 is sized from the real store: 3014
+rows at 146 characters, 3.8 MB, so the ceiling is roughly 1.3 MB of tombstones --
+enough to undo one mistaken bulk delete of a normal store, small enough to be
+bounded.
+
+**Decision on the clock.** `grave` returns newest first. The tombstone timestamp
+has second precision and one prune writes every row in the same second, so the
+ordering key had to be a monotonic sequence: `seq INTEGER PRIMARY KEY
+AUTOINCREMENT`. `AUTOINCREMENT` specifically, not a bare `INTEGER PRIMARY KEY`:
+SQLite reuses a freed rowid, and a row that is restored and deleted again must
+sort as the newest, not inherit an old slot. Measured -- with plain rowid, a
+re-archived row landed at position 49 of 49 rather than last by recency.
+
+**The bug this exposed.** The first implementation inserted tombstones in the
+order `_archive` received its params. `prune` builds its drop list newest-session
+first, so a batch of tombstones was written oldest-first and `grave` reported the
+oldest deletion in the batch as the newest. The fix is to collect every row
+across all params and sort once by the source table's `rowid` -- the write order
+of the memories themselves -- before inserting. This is the third time in this
+decision that a plausible ordering was wrong; the archive's recency is a fact
+about insertion, and only an explicit sort makes it one.
+
+**Evidence.** `tests/test_graveyard.py` gains a `TestCap` class: growth stops at
+the cap over 25 prune rounds, the newest tombstones survive, the recent batch is
+still restorable, the expired batch is not, the cap holds after reopening the
+database, and one batch comes back in true reverse-write order (s4, s3, s2, s1,
+s0). `test_stats_reports_archived_rows` asserts the count moves 0 -> 1 -> 0
+across delete and restore.
+
+No retrieval number moved: hit@1 0.9500 / MRR 0.9613, PMB 42/43 and 74/77.
+638 tests pass. The archive is write-path only.
+
+**What this does not establish.** 1000 is not measured as the right number, only
+as a bounded one -- the same honesty D-055 records about the decay factor. A
+store with much shorter memories could afford a larger archive, and one with
+very long ones should probably use a smaller cap than the constant allows.

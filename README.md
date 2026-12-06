@@ -556,6 +556,12 @@ restored memory keeps its id, weight, access count and tags rather than coming
 back as a blank 0.5 (D-060). Forgetting still frees the index; that was always
 the point, and durability was the thing missing.
 
+The archive is capped at 1000 tombstones and expires the oldest first, so a
+store that prunes in a loop stops growing instead of keeping a second copy of
+everything it ever dropped. `stats` reports the archived count next to the live
+ones, because a store that only counts live rows looks empty after a prune while
+the bytes are still there (D-061).
+
 **Still library-only:** `duplicates_of` has **zero** occurrences in `cli.py`
 and `mcp_server.py`. It answers "what looks like this one memory" and is not on
 the search path; the store-wide question goes through `duplicate_groups`.
@@ -587,9 +593,9 @@ refusals separating.
 
 **Not built:** cross-session synthesis, multimodal, schema on `kind`,
 multi-retriever fusion, a recall scheduler, query-time traversal across `refs`.
-Repetition is reported (`duplicates`) but not merged (D-057). The graveyard is
-never compacted: nothing expires archived rows, so a store that deletes a lot
-keeps the bytes until someone drops the table.
+Repetition is reported (`duplicates`) but not merged (D-057). The graveyard
+keeps at most 1000 tombstones; past that the oldest deletions are gone for good,
+so `restore` only reaches back that far (D-061).
 
 **Measured and rejected:** query-time graph traversal (D-024), write-time
 extraction (D-023), chunking LoCoMo sessions for retrieval (D-037), running

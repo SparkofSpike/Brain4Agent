@@ -260,7 +260,10 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "b4a_stats",
-        "description": "Counts: turns stored, sessions, distinct index terms.",
+        "description": (
+            "Counts: turns stored, sessions, distinct index terms, and how many "
+            "deleted memories are archived."
+        ),
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -417,8 +420,10 @@ class Server:
             return self._session(args)
         if name == "b4a_stats":
             st = self.store.stats()
+            archived = st["graveyard"]
+            tail = f", archived {archived}" if archived else ""
             return _text(
-                f"turns {st['turns']}, sessions {st['sessions']}, terms {st['index_terms']}"
+                f"turns {st['turns']}, sessions {st['sessions']}, terms {st['index_terms']}{tail}"
             )
         if name == "b4a_reinforce":
             return self._reinforce(args)
