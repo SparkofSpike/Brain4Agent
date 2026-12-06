@@ -60,6 +60,7 @@ class TestHandshake:
             "b4a_duplicates",
             "b4a_grave",
             "b4a_restore",
+            "b4a_compact",
         }
 
     def test_every_tool_has_schema(self, server: Server) -> None:

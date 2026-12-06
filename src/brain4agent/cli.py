@@ -371,6 +371,33 @@ def cmd_stats(args: argparse.Namespace) -> int:
         store.close()
 
 
+def cmd_compact(args: argparse.Namespace) -> int:
+    """Return free space to the filesystem after deletions.
+
+    Deleting rows never shrinks the file, and in WAL mode the deletes sit in the
+    log, so a pruned store can be *larger* than before it was pruned. This is
+    the only command that gives the space back.
+    """
+    store = _open(args)
+    try:
+        result = store.compact(dry_run=not args.apply)
+        print(f"main  {result['main']:>12,} bytes")
+        print(f"wal   {result['wal']:>12,} bytes")
+        print(f"shm   {result['shm']:>12,} bytes")
+        if args.apply:
+            print(f"total {result['total']:>12,} bytes")
+            print(f"reclaimed {result['reclaimed']:,} bytes")
+            return 0
+        print(f"total {result['total']:>12,} bytes")
+        print("(dry run -- pass --apply to rewrite the file and truncate the log)")
+        return 0
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+
+
 def cmd_prune(args: argparse.Namespace) -> int:
     """Keep only the most recently written sessions."""
     store = _open(args)
@@ -690,6 +717,14 @@ def build_parser() -> argparse.ArgumentParser:
     g = sub.add_parser("grave", help="list deleted memories, newest first")
     g.add_argument("--limit", type=int, default=20, help="how many rows to show")
     g.set_defaults(func=cmd_grave)
+
+    c = sub.add_parser("compact", help="reclaim disk space left behind by deletions")
+    c.add_argument(
+        "--apply",
+        action="store_true",
+        help="rewrite the file and truncate the WAL; without it this only reports",
+    )
+    c.set_defaults(func=cmd_compact)
 
     r = sub.add_parser("restore", help="bring deleted memories back")
     r.add_argument("--session", help="restore every archived turn from a session")

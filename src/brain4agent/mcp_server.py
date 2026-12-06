@@ -342,6 +342,21 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "b4a_compact",
+        "description": (
+            "Reclaim disk space left behind by deletions. Deleting rows never "
+            "shrinks the SQLite file, and in WAL mode the deletes accumulate in "
+            "the log -- a pruned store can be larger than before it was pruned. "
+            "Reports before/after bytes and bytes reclaimed. **Dry run unless "
+            "apply is true**; compaction blocks other writers while it rewrites "
+            "the file."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"apply": {"type": "boolean", "default": False}},
+        },
+    },
 ]
 
 
@@ -435,6 +450,8 @@ class Server:
             return self._grave(args)
         if name == "b4a_restore":
             return self._restore(args)
+        if name == "b4a_compact":
+            return self._compact(args)
         raise _ToolError(f"unknown tool: {name}")
 
     # -- tools -------------------------------------------------------------
@@ -611,6 +628,21 @@ class Server:
         if not restored:
             raise _ToolError(f"nothing archived for {session_id or memory_id}")
         return _text(json.dumps({"restored": restored}, ensure_ascii=False))
+
+    def _compact(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Give deleted space back to the filesystem. Dry run by default.
+
+        Compaction rewrites the whole file and holds a write lock while it runs,
+        so it is not something a model should trigger by accident on a large
+        store -- the same reasoning as the dry-run default on deletion.
+        """
+        apply = _arg_bool(args, "apply", False)
+        try:
+            result = self.store.compact(dry_run=not apply)
+        except RuntimeError as exc:
+            raise _ToolError(str(exc)) from exc
+        result["applied"] = apply
+        return _text(json.dumps(result, ensure_ascii=False))
 
     def _duplicates(self, args: dict[str, Any]) -> dict[str, Any]:
         """Groups of verbatim-equal memories. Reports; never merges (D-028).
