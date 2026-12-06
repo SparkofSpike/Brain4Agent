@@ -21,7 +21,7 @@ from brain4agent.judge import Judge, JudgeError
 from brain4agent.store import Memory, MemoryStore
 from brain4agent.tokenize import BM25, tokenize, word_tokens
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "BM25",

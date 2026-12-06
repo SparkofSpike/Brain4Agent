@@ -6,6 +6,29 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
+### Fixed
+
+- **The commit guard's allowlist exempted whole files.** `ALLOW` promised
+  line-level matching and implemented `if path in ALLOW: return []`, so
+  `.gitignore` and four others were never scanned at all. Exemptions are now
+  (path, rule, exact line), `--scan-tracked` runs in CI rather than only at
+  release time, and the path-resolution bug that made every exemption dead on
+  `--scan-dir` is fixed (D-058).
+
+- **The proactive-recall hook never read a prompt.** It used
+  `[Console]::In.ReadToEnd()`, which is empty under the `powershell -File`
+  invocation its own README shows, so it exited 0 with no output on every
+  prompt -- indistinguishable from a correct "nothing relevant". It reads the
+  raw stdin stream now, and the README tells the caller to set
+  `$OutputEncoding` first, because PowerShell replaces CJK with `?` before the
+  script runs (D-059).
+
+- `integrations/README.md` listed seven MCP tools when the server had ten;
+  a test now asserts every tool-listing document against the server's own
+  schema table.
+
 ### Added
 
 - `grave` (CLI) and `b4a_grave` (MCP) list what has been deleted, newest first,
