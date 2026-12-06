@@ -381,6 +381,46 @@ def cmd_prune(args: argparse.Namespace) -> int:
         store.close()
 
 
+def cmd_grave(args: argparse.Namespace) -> int:
+    """Show what was deleted, so a prune can be reviewed after the fact."""
+    store = _open(args)
+    try:
+        rows = store.grave(limit=args.limit)
+        total = store.graveyard_size()
+        if not rows:
+            print("nothing deleted")
+            return 0
+        for row in rows:
+            first = row["content"].splitlines()[0][:80] if row["content"] else ""
+            print(
+                f"{row['id'][:12]}  {row['deleted_at'][:19]}  {row['reason']:<17} "
+                f"w={row['weight']:.2f}  {first}"
+            )
+        if total > len(rows):
+            print(f"... {total - len(rows)} more; raise --limit to see them")
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    """Put deleted memories back. Undoes prune, prune-by-weight and forget."""
+    if bool(args.session) == bool(args.memory):
+        print("pass exactly one of --session or --memory", file=sys.stderr)
+        return 2
+    store = _open(args)
+    try:
+        restored = store.restore(session_id=args.session, memory_id=args.memory)
+        if not restored:
+            where = args.session or args.memory
+            print(f"nothing archived for {where}", file=sys.stderr)
+            return 1
+        print(f"restored {restored} memories")
+        return 0
+    finally:
+        store.close()
+
+
 def cmd_forget(args: argparse.Namespace) -> int:
     store = _open(args)
     try:
@@ -644,6 +684,15 @@ def build_parser() -> argparse.ArgumentParser:
     f = sub.add_parser("forget", help="delete a session")
     f.add_argument("session")
     f.set_defaults(func=cmd_forget)
+
+    g = sub.add_parser("grave", help="list deleted memories, newest first")
+    g.add_argument("--limit", type=int, default=20, help="how many rows to show")
+    g.set_defaults(func=cmd_grave)
+
+    r = sub.add_parser("restore", help="bring deleted memories back")
+    r.add_argument("--session", help="restore every archived turn from a session")
+    r.add_argument("--memory", help="restore one memory by id")
+    r.set_defaults(func=cmd_restore)
 
     sp = sub.add_parser(
         "supersede",

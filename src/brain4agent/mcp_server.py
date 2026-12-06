@@ -311,6 +311,34 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "b4a_grave",
+        "description": (
+            "List what has been deleted, newest first, with why and when. Every "
+            "delete path archives the row before removing it, so this answers "
+            "'what did that prune actually take' after the fact. Read-only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"limit": {"type": "integer", "default": 20}},
+        },
+    },
+    {
+        "name": "b4a_restore",
+        "description": (
+            "Put deleted memories back, undoing prune, prune-by-weight or forget. "
+            "Pass exactly one of session_id or memory_id. The row returns with "
+            "its original id, weight, access count and tags -- a restored memory "
+            "is the same memory, not a copy that has to earn its history again."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "memory_id": {"type": "string"},
+            },
+        },
+    },
 ]
 
 
@@ -398,6 +426,10 @@ class Server:
             return self._forget_decayed(args)
         if name == "b4a_duplicates":
             return self._duplicates(args)
+        if name == "b4a_grave":
+            return self._grave(args)
+        if name == "b4a_restore":
+            return self._restore(args)
         raise _ToolError(f"unknown tool: {name}")
 
     # -- tools -------------------------------------------------------------
@@ -541,6 +573,39 @@ class Server:
                 }
             )
         )
+
+    def _grave(self, args: dict[str, Any]) -> dict[str, Any]:
+        """What was deleted and why. Read-only, so it needs no guard."""
+        limit = _arg_int(args, "limit", 20)
+        if limit < 1:
+            raise _ToolError("limit must be at least 1")
+        rows = self.store.grave(limit=limit)
+        return _text(
+            json.dumps(
+                {
+                    "total": self.store.graveyard_size(),
+                    "shown": len(rows),
+                    "memories": rows,
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    def _restore(self, args: dict[str, Any]) -> dict[str, Any]:
+        """The undo path for every delete the other tools can perform.
+
+        Exactly one selector, and an unknown one is an error rather than a
+        silent zero: a model that names a session and gets 0 back needs to know
+        it is looking at the wrong store, not that the session was empty.
+        """
+        session_id = _arg_str(args, "session_id")
+        memory_id = _arg_str(args, "memory_id")
+        if bool(session_id) == bool(memory_id):
+            raise _ToolError("pass exactly one of session_id or memory_id")
+        restored = self.store.restore(session_id=session_id, memory_id=memory_id)
+        if not restored:
+            raise _ToolError(f"nothing archived for {session_id or memory_id}")
+        return _text(json.dumps({"restored": restored}, ensure_ascii=False))
 
     def _duplicates(self, args: dict[str, Any]) -> dict[str, Any]:
         """Groups of verbatim-equal memories. Reports; never merges (D-028).
