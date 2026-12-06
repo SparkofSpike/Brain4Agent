@@ -4185,3 +4185,65 @@ exist: the rejected similarity pass is the closest evidence, and it is 36 rows.
 Retrieval is untouched by this decision, and no benchmark number moved -- the
 numbers here come from the real store, because that is where repetition lives.
 
+## D-058 The commit guard exempted whole files, so its allowlist was a blind spot
+
+**Context.** `tools/check_no_local_context.py` exists because three leaks
+reached the published tree and a written rule stopped none of them (see its
+module docstring). Its `ALLOW` docstring said exemptions were *"matched
+against the whole path plus line, so be specific"*. The implementation was
+`if path in ALLOW: return []` -- an exemption by **file**. Five files were on
+that list: `.gitignore`, three `bench/nmem` files, and the guard itself. None
+of them was ever scanned.
+
+The cost showed up immediately. Adding a comment to `.gitignore` that named
+the directory the promo material went to -- a drive-letter path, exactly what
+the `machine-local path` rule refuses -- produced a clean commit. The hook
+passed it because the *file* was exempt, and the docstring had promised the
+*line* would be the unit.
+
+A second bug hid underneath. `_scan_paths` handed `scan()` an absolute path
+(`full.as_posix()`) while `ALLOW` and the self-exemption are keyed on
+repo-relative names. Every entry was therefore dead on the `--scan-dir` and
+`--scan-archive` code paths, which is what `release.yml` calls. The hook and
+the release scan disagreed about the same tree, silently.
+
+**Decision.** An exemption is now `(path, rule label, exact stripped line
+text)`. Only that line is skipped; the rest of the file is still scanned.
+`tools/check_no_local_context.py` keeps the one whole-file exemption, because
+it necessarily contains every pattern as a literal -- exempting it line by line
+would mean editing the exemption list every time a rule is added.
+
+Exact text rather than a regex on purpose: a pattern that stops matching the
+file after a refactor is a dead exemption nobody notices, and
+`test_every_allow_entry_matches_the_line_it_claims` now fails when a listed
+line no longer exists. `_scan_paths` resolves every path relative to `ROOT`
+before keying it.
+
+The check also moves into `test.yml`. It ran only in `release.yml`, at tag
+time, so a leak could sit on `main` until the next release refused to
+publish. The CI step runs `--scan-tracked` rather than `--scan-dir .`:
+scanning the directory walks `.git` and whatever local state a developer has
+(a private memory store, agent transcripts), so it fails on a clean checkout's
+neighbours instead of on the code. `--scan-tracked` scans `git ls-files`,
+which is exactly what would ship.
+
+**Evidence that the tests reach the code.** Both fixes were reverted and the
+new tests re-run:
+
+- restoring `if path in [p for p, _, _ in ALLOW]: return []` reddens all five
+  `test_an_allowlisted_file_is_still_scanned_elsewhere` cases -- one per
+  previously exempt file;
+- restoring `rel = full.as_posix()` reddens
+  `test_the_ci_entry_point_is_clean` and
+  `test_scan_paths_uses_repo_relative_names`, the latter reporting the
+  `.neuralmemory/` line it should have exempted.
+
+This is D-042's lesson again: the old guard had no tests at all, and a green
+hook that never looked inside its own allowlist was indistinguishable from one
+that did.
+
+**What this does not establish.** The rule set is unchanged. A leak that
+matches no pattern still passes; this fixes the exemption mechanism, not the
+detector. `.git/hooks/pre-commit` still is not distributed by cloning and is
+still bypassed by `--no-verify` -- CI is now the backstop, which is why the
+CI step matters more than the local hook.
