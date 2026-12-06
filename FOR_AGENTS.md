@@ -140,6 +140,13 @@ Ten tools:
   that count, so exact text is the whole of what the repetition supports (D-057).
   Library callers get the same answer from `duplicate_groups`; `duplicates_of`
   answers the narrower "what looks like this one memory".
+- **`b4a_grave`** — what has been deleted, newest first, with the reason and the
+  timestamp. Every delete path archives the row before removing it, so this is
+  how you find out what a prune actually took.
+- **`b4a_restore`** — put deleted memories back. Pass `session_id` or
+  `memory_id`, not both. The row returns with its original id, weight, access
+  count and tags, so a restored memory is the same memory rather than a copy
+  that has to earn its history again (D-060).
 
 ### Skill (no client restart)
 

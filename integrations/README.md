@@ -15,14 +15,16 @@ The default integration. Any MCP client can load it:
 }}}
 ```
 
-Ten tools: `b4a_remember`, `b4a_supersede`, `b4a_unsupersede`, `b4a_recall`,
+Twelve tools: `b4a_remember`, `b4a_supersede`, `b4a_unsupersede`, `b4a_recall`,
 `b4a_ask`, `b4a_session`, `b4a_stats`, `b4a_reinforce`, `b4a_forget_decayed`,
-`b4a_duplicates`. The `b4a_` prefix keeps them from colliding with another
-memory server in the same client.
+`b4a_duplicates`, `b4a_grave`, `b4a_restore`. The `b4a_` prefix keeps them from
+colliding with another memory server in the same client.
 
 Two of them delete memories and neither does so by default:
 `b4a_forget_decayed` is a dry run unless `apply: true`, and it refuses to
-remove more than half the store in one call (D-055, D-056).
+remove more than half the store in one call (D-055, D-056). Every delete is
+archived first, so `b4a_grave` shows what went and `b4a_restore` puts it back --
+forgetting releases the index rather than destroying the only copy.
 
 Requires `pip install -e ".[precise]"` (or `pip install Brain4Agent[precise]`
 once published).

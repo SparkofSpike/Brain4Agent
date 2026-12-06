@@ -152,7 +152,7 @@ different projects, so merging them is your call, not the tool's (D-028).
 }}}
 ```
 
-Ten tools:
+Twelve tools:
 
 | Tool | Purpose |
 |---|---|
@@ -166,6 +166,8 @@ Ten tools:
 | `b4a_reinforce` | Raise one memory's weight; retrieval does this itself when `BRAIN4AGENT_REINFORCE=1` |
 | `b4a_forget_decayed` | Decay, then count or delete rows below a floor; **dry run unless `apply` is true** |
 | `b4a_duplicates` | Groups of memories saying the same thing; reports, never merges |
+| `b4a_grave` | What has been deleted, newest first, with why and when |
+| `b4a_restore` | Put deleted memories back; undoes any delete, keeping id and history |
 
 `b4a_forget_decayed` refuses to delete more than half the store in one call, and
 `decay` skips any memory a search has returned -- both guards exist because
@@ -520,7 +522,7 @@ unambiguous.
 | Conflict resolution | **Built.** `supersede(old, new)`; the replaced memory stops surfacing. PrecisionMemBench supersession category: 3/3. |
 | Write-path deduplication / pattern extraction | **Not built.** Extraction exists (`remember()`) and is **off by default** (D-023). Repetition is reported by `duplicates_of` (one memory) and `duplicate_groups` (whole store, on CLI `duplicates` and MCP `b4a_duplicates`); nothing is ever merged (D-028, D-057). |
 | Multi-retriever fusion | **Not built.** One retriever: BM25. |
-| Forgetting / consolidation | **Partial.** `prune(keep_sessions=N)` is recency-based size control. `decay` and `prune_by_weight` are on the CLI (`decay`, `prune-by-weight`) and in MCP (`b4a_forget_decayed`), both guarded: `decay` skips memories a search has returned, and pruning refuses to delete more than half the store unless told to, so the 45-pass wipe D-055 measured cannot happen. **Dry run by default** -- `--apply`/`apply: true` is required to delete. Consolidation is still absent: nothing merges or summarises. Recovering a noisy corpus needs deleting 95% of it (D-022). |
+| Forgetting / consolidation | **Partial.** `prune(keep_sessions=N)` is recency-based size control. `decay` and `prune_by_weight` are on the CLI (`decay`, `prune-by-weight`) and in MCP (`b4a_forget_decayed`), both guarded: `decay` skips memories a search has returned, and pruning refuses to delete more than half the store unless told to, so the 45-pass wipe D-055 measured cannot happen. **Dry run by default** -- `--apply`/`apply: true` is required to delete. **Every delete is reversible.** All three delete paths archive the row first, so `grave` / `b4a_grave` shows what went and `restore` / `b4a_restore` puts it back with its original id, weight, access count and tags. Consolidation is still absent: nothing merges or summarises. |
 | Cross-session aggregation | **Partial.** `duplicates` / `b4a_duplicates` groups memories that say the same thing, across sessions, with no model in the loop: 1013 of 2999 rows (33.8%) on the real store fall into 45 groups, the largest holding 140 copies. Reports only; nothing is merged. Topic-level aggregation is still absent -- a SimHash similarity pass adds 36 rows to that 1013, so grouping on exact text is the whole of what the repetition supports (D-057). |
 | Proactive recall | **Partial.** `recall-context` for client-side hooks; no scheduler. |
 | Multimodal | **Not built.** |
@@ -545,6 +547,14 @@ cross-session aggregation that needs no model. CLI `duplicates` and MCP
 count and a session count per group. They report and never merge: telling two
 memories are one statement is the caller's call (D-028), and a run against the
 real store puts 1013 of 2999 rows (33.8%) into 45 groups (D-057).
+
+**Deletion has an undo.** `grave` and `restore` on the CLI, `b4a_grave` and
+`b4a_restore` over MCP. All three delete paths -- `prune`, `prune_by_weight`,
+`forget_session` -- archive the row into a `graveyard` table in the same
+transaction as the delete, so nothing the store removes is beyond recall and a
+restored memory keeps its id, weight, access count and tags rather than coming
+back as a blank 0.5 (D-060). Forgetting still frees the index; that was always
+the point, and durability was the thing missing.
 
 **Still library-only:** `duplicates_of` has **zero** occurrences in `cli.py`
 and `mcp_server.py`. It answers "what looks like this one memory" and is not on
@@ -577,7 +587,9 @@ refusals separating.
 
 **Not built:** cross-session synthesis, multimodal, schema on `kind`,
 multi-retriever fusion, a recall scheduler, query-time traversal across `refs`.
-Repetition is reported (`duplicates`) but not merged (D-057).
+Repetition is reported (`duplicates`) but not merged (D-057). The graveyard is
+never compacted: nothing expires archived rows, so a store that deletes a lot
+keeps the bytes until someone drops the table.
 
 **Measured and rejected:** query-time graph traversal (D-024), write-time
 extraction (D-023), chunking LoCoMo sessions for retrieval (D-037), running

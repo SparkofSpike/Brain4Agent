@@ -8,6 +8,17 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `grave` (CLI) and `b4a_grave` (MCP) list what has been deleted, newest first,
+  with the reason and timestamp. `restore` (CLI) and `b4a_restore` (MCP) put it
+  back by session or memory id, keeping the original id, weight, access count
+  and tags (D-060).
+
+- **Every delete path is now reversible.** `prune`, `prune_by_weight` and
+  `forget_session` copy the row into a `graveyard` table inside the same
+  transaction as the delete, so a crash cannot land between them and no delete
+  can take something the store cannot name afterwards. Forgetting still frees the
+  in-memory index, which was the point; it no longer destroys the only copy.
+
 - `decay` and `prune-by-weight` (CLI) and `b4a_forget_decayed` / `b4a_reinforce`
   (MCP) put weight-based forgetting on the product surface for the first time.
   Deletion is a dry run without `--apply`, `decay` skips memories a search
