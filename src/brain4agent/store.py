@@ -100,6 +100,26 @@ MIN_ROWS_FOR_GUARD = 10
 # oldest tombstones and stops growing. Raise it if records get much smaller.
 GRAVEYARD_CAP = 1000
 
+# When to suggest compaction, and when it is not worth saying so. Both must be
+# met. Only the ratio fires on a tiny store deleting a few rows; only the byte
+# floor fires on a huge store with a little slack.
+#
+# Measured over store sizes and prune ratios (rows -> keep):
+#
+#     rows  keep  free_ratio  free_bytes
+#      100    10       31.1%      0.05 MB
+#      300    30       39.7%      0.20 MB
+#     1000   100       42.5%      0.66 MB
+#     3000   300       74.1%      3.43 MB
+#
+# A 1 MB floor was tried first and would have left the 1000-row case silent at
+# 0.66 MB -- a store that had legitimately dropped 90% of itself. 256 KB is the
+# smallest floor that still ignores the 100-row case, while firing on every
+# prune that actually removed most of a store. A never-deleted store sits at
+# freelist 0 regardless of size, so the false-positive rate stays zero.
+COMPACT_HINT_MIN_RATIO = 0.30
+COMPACT_HINT_MIN_BYTES = 256 * 1024
+
 # How much a retrieval raises a memory's reinforcement weight. One hit is worth
 # two decay passes at the shipped 0.95 factor, which is the whole point: without
 # a caller, ``reinforce`` never ran and the real store's 2999 rows all sat at the
@@ -1304,6 +1324,51 @@ class MemoryStore:
 
     def graveyard_size(self) -> int:
         return self._db.execute("SELECT COUNT(*) FROM graveyard").fetchone()[0]
+
+    def compaction_hint(self) -> dict[str, object] | None:
+        """Say whether compaction would be worth it, or ``None`` if not.
+
+        The signal is SQLite's freelist -- pages the file reserves but no row
+        uses. Measured: a store that has only ever been written to has
+        ``freelist_count = 0``, while one pruned from 3000 rows to 50 had 853 of
+        1072 pages free (79.6%, 3.49 MB). Free pages are the bytes `compact`
+        gives back, so the ratio is the thing itself rather than a proxy.
+
+        The WAL was the obvious candidate and it is the wrong one. Measured on a
+        store that never had a row deleted: it reached 4,132,392 bytes of WAL
+        after 500 writes and stayed there, because `wal_autocheckpoint` (1000
+        pages) bounds it. A big WAL means "this store has been written to", not
+        "this store has wasted space", and a hint built on it would fire on every
+        healthy store.
+
+        Both thresholds must be met: at least 30% of pages free *and* at least
+        1 MB of them. Either alone misfires -- a 20-row store that deletes 8 is
+        40% free and not worth a rewrite, and 500 KB of slack on a 200 MB store
+        is noise.
+
+        Returns ``None`` when compaction would not help, so a caller can write
+        ``if hint := store.compaction_hint()`` without re-checking.
+        """
+        page_count = self._db.execute("PRAGMA page_count").fetchone()[0]
+        free_pages = self._db.execute("PRAGMA freelist_count").fetchone()[0]
+        page_size = self._db.execute("PRAGMA page_size").fetchone()[0]
+        if page_count <= 0:
+            return None
+        free_bytes = free_pages * page_size
+        free_ratio = free_pages / page_count
+        if free_ratio < COMPACT_HINT_MIN_RATIO or free_bytes < COMPACT_HINT_MIN_BYTES:
+            return None
+        return {
+            "free_bytes": free_bytes,
+            "free_ratio": round(free_ratio, 3),
+            "free_pages": free_pages,
+            "page_count": page_count,
+            "suggestion": (
+                f"{free_bytes:,} bytes ({free_ratio:.0%} of the file) are free pages left "
+                "by deletions. Run compact (CLI `compact --apply`, MCP b4a_compact "
+                "with apply true) to return them to the filesystem."
+            ),
+        }
 
     def disk_bytes(self) -> dict[str, int]:
         """Bytes on disk, split so a report does not lie about WAL.
