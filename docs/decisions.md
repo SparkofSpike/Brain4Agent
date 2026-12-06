@@ -4308,3 +4308,68 @@ process, because only the child form has the real pipe.
 unmeasured; proving it would need a task where the prompt alone lacks context
 that the store has. The hook now does what its documentation says, which is a
 lower bar than "proactive recall works" and the only one this change clears.
+
+## D-060 Forgetting is an index operation, not a destruction
+
+**Context.** Every delete path in the store was final. `prune`,
+`prune_by_weight` and `forget_session` each issued a bare `DELETE`, and
+`prune_by_weight` said so in its own docstring: *"Deleting is irreversible and
+this is the kind of operation that should be looked at once before it runs."*
+
+D-055 and D-056 had already added three guards, all of them aimed at the moment
+*before* a delete: a dry run by default, a refusal above half the store, and a
+skip for anything a search had returned. Those answer "should this run". None
+answers "I ran it and it was wrong" -- and D-022 is explicit that recovering a
+noisy corpus needs deleting 95% of it, so the wrong run is not a hypothetical.
+
+The README listed this as the missing piece under "Not built: recovering after
+forgetting".
+
+**Decision.** A `graveyard` table, written in the same transaction as the delete.
+
+The row's original id, session, role, content, timestamps, tokens, tags, weight,
+access count and both bitemporal windows are copied verbatim, plus `deleted_at`
+and `reason` (`prune`, `prune_by_weight`, `forget_session`). The DELETE follows
+inside the same `with self._db:` block, so there is no window where a crash
+leaves a row removed but unarchived.
+
+`grave` / `b4a_grave` lists what went, newest first. `restore` / `b4a_restore`
+takes one session id or one memory id and reinserts the row.
+
+**Why a side table and not a soft-delete flag.** A `deleted` column on
+`memories` would have been less code, and wrong: every read path -- the BM25
+index build, `sessions`, `stats`, `duplicate_groups`, the corpus_missing
+computation -- would have to learn to filter it, and one that forgot would
+resurrect a deleted memory. Missing a filter in a table nobody queries is
+invisible; missing it in `memories` is a correctness bug in retrieval. The
+graveyard is only read when someone asks for it.
+
+**Why `restore` reuses the id.** A restored memory with a new id would silently
+dangle every reference to the old one -- `superseded_by` chains, `refs` edges,
+and any id a caller kept from an earlier `b4a_recall`. It would also reset
+`accesses` and `weight` to defaults, so a memory that had earned reinforcement
+would come back indistinguishable from one never used. The tests assert id,
+`created_at`, weight, access count and tags all survive the round trip.
+
+**Idempotence.** Restoring twice returns 1 then 0, not an error: "already live"
+is not a failure. Re-deleting a restored row replaces its graveyard entry rather
+than adding a second one, so one memory cannot accumulate a history of identical
+tombstones.
+
+**What this costs.** The bytes of a deleted row stay on disk until someone drops
+the table. That is the trade: the store already indexes only what is live, and
+`VACUUM` after a large prune is the caller's decision, not something a library
+should do behind them. There is no expiry -- a `graveyard` retention policy
+would need a number nobody has measured.
+
+**Evidence.** 18 tests in `tests/test_graveyard.py`. Removing the `_archive`
+call from `forget_session` alone reddens 11 of them, including
+`test_restored_memory_is_searchable_again`, `test_restore_keeps_the_history` and
+the CLI round trip -- so the tests reach the archive, not just the restore
+wrapper. `dry_run` and a guard-refused prune are both asserted to leave the
+graveyard empty: reporting a deletion must not record one.
+
+No retrieval number moved. hit@1 0.9500 / MRR 0.9613 (Chinese), LoCoMo 0.7054 /
+0.7921, PMB 42/43 and 74/77 -- identical to the baseline. The change adds a
+table and a write inside an existing transaction; it does not touch the index,
+the tokenizer or the scoring path.
