@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from brain4agent.store import MemoryStore
+from brain4agent.store import GRAVEYARD_CAP, MemoryStore
 
 
 @pytest.fixture()
@@ -72,6 +72,102 @@ class TestArchive:
         rows = store.grave()
         assert len(rows) == 1
         assert rows[0]["reason"] == "forget_session"
+
+
+class TestStats:
+    def test_stats_reports_archived_rows(self, store: MemoryStore) -> None:
+        """A store that only counts live rows looks empty after a prune.
+
+        Without this the user sees turns 0 / sessions 0 and no sign that two
+        hundred memories are sitting on disk.
+        """
+        assert store.stats()["graveyard"] == 0
+        store.forget_session("s1")
+        assert store.stats()["graveyard"] == 1
+        store.restore(session_id="s1")
+        assert store.stats()["graveyard"] == 0
+
+    def test_cli_stats_shows_archived_count(self, tmp_path: Path) -> None:
+        db = tmp_path / "stats.db"
+        with MemoryStore(db) as s:
+            s.add("部署目录在 /opt/demo-app", session_id="s1", role="assistant")
+            s.forget_session("s1")
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", "-m", "brain4agent", "--db", str(db), "stats"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=120,
+        )
+        assert result.returncode == 0
+        assert "archived 1" in result.stdout
+
+
+class TestCap:
+    """The archive must stay bounded, or it is a second copy of the store."""
+
+    def test_growth_stops_at_the_cap(self, tmp_path: Path) -> None:
+        db = tmp_path / "cap.db"
+        with MemoryStore(db) as s:
+            for round_no in range(25):
+                for i in range(50):
+                    s.add(f"r{round_no}-{i}", session_id=f"r{round_no}x{i}", role="user")
+                s.prune(keep_sessions=5)
+            assert s.graveyard_size() == GRAVEYARD_CAP, s.graveyard_size()
+
+    def test_newest_tombstones_are_kept(self, tmp_path: Path) -> None:
+        db = tmp_path / "cap2.db"
+        with MemoryStore(db) as s:
+            for round_no in range(25):
+                for i in range(50):
+                    s.add(f"r{round_no}-{i}", session_id=f"r{round_no}x{i}", role="user")
+                s.prune(keep_sessions=5)
+            rows = s.grave(limit=3)
+            assert rows[0]["session_id"].startswith("r24"), rows[0]
+
+    def test_the_recent_batch_is_still_restorable(self, tmp_path: Path) -> None:
+        db = tmp_path / "cap3.db"
+        with MemoryStore(db) as s:
+            for round_no in range(25):
+                for i in range(50):
+                    s.add(f"r{round_no}-{i}", session_id=f"r{round_no}x{i}", role="user")
+                s.prune(keep_sessions=5)
+            assert s.restore(session_id="r24x7") == 1
+
+    def test_expired_tombstones_cannot_be_restored(self, tmp_path: Path) -> None:
+        db = tmp_path / "cap4.db"
+        with MemoryStore(db) as s:
+            for round_no in range(25):
+                for i in range(50):
+                    s.add(f"r{round_no}-{i}", session_id=f"r{round_no}x{i}", role="user")
+                s.prune(keep_sessions=5)
+            assert s.restore(session_id="r0x7") == 0
+
+    def test_cap_holds_after_reopening(self, tmp_path: Path) -> None:
+        db = tmp_path / "cap5.db"
+        with MemoryStore(db) as s:
+            for round_no in range(25):
+                for i in range(50):
+                    s.add(f"r{round_no}-{i}", session_id=f"r{round_no}x{i}", role="user")
+                s.prune(keep_sessions=5)
+        with MemoryStore(db) as s:
+            assert s.graveyard_size() <= GRAVEYARD_CAP
+
+    def test_grave_reports_newest_first_within_one_batch(self, tmp_path: Path) -> None:
+        """A single prune stamps every tombstone with the same timestamp.
+
+        Ordering by that timestamp alone is arbitrary, so recency has to come
+        from insertion order. The first version ordered by the caller's session
+        list, which prune builds newest-first, so the batch came out reversed and
+        the oldest deletion was reported as the newest.
+        """
+        db = tmp_path / "cap6.db"
+        with MemoryStore(db) as s:
+            for i in range(6):
+                s.add(f"mem-{i}", session_id=f"s{i}", role="user")
+            s.prune(keep_sessions=1)
+            rows = s.grave(limit=10)
+            assert [r["session_id"] for r in rows] == ["s4", "s3", "s2", "s1", "s0"]
 
 
 class TestRestore:

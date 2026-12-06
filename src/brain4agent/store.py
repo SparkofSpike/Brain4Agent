@@ -83,6 +83,23 @@ MAX_CONTENT_CHARS = 100_000
 # does not.
 MIN_ROWS_FOR_GUARD = 10
 
+# How many archived rows the graveyard may hold. A fixed ceiling, not a fraction
+# of the store: every formula tied to the store size was wrong in a way that took
+# a measurement to see.
+#
+# - A cap on the *current* live count collapses exactly when the archive fills:
+#   prune 100 rows down to 1 and a cap of 10 refuses the 99 tombstones the prune
+#   just made, so the undo it exists for is impossible.
+# - A cap on the *high-water* mark grows with the archive it is supposed to
+#   bound: each prune raises the mark, the mark raises the cap, and nothing ever
+#   expires (measured: 100 rows -> grave 99 -> cap 200 -> grave 499 -> cap 602).
+#
+# 1000 rows is chosen so a single mistaken bulk delete of a normal store still
+# fits (the real store is 3014 rows at 146 chars / 3.8 MB, so 1000 tombstones are
+# ~1.3 MB -- a bounded cost), while a prune loop that runs for years expires its
+# oldest tombstones and stops growing. Raise it if records get much smaller.
+GRAVEYARD_CAP = 1000
+
 # How much a retrieval raises a memory's reinforcement weight. One hit is worth
 # two decay passes at the shipped 0.95 factor, which is the whole point: without
 # a caller, ``reinforce`` never ran and the real store's 2999 rows all sat at the
@@ -183,7 +200,8 @@ CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at);
 -- every delete path in this file used to be irreversible. The columns are the
 -- memories row verbatim plus why and when it went.
 CREATE TABLE IF NOT EXISTS graveyard (
-    id          TEXT PRIMARY KEY,
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    id          TEXT NOT NULL UNIQUE,
     session_id  TEXT NOT NULL,
     role        TEXT NOT NULL,
     content     TEXT NOT NULL,
@@ -1189,10 +1207,34 @@ class MemoryStore:
         Called inside the same transaction as the DELETE it precedes, so a crash
         cannot land between them. ``INSERT OR REPLACE`` because a restored memory
         that is deleted again should keep one graveyard row, the latest.
+
+        Rows are inserted in the source table's global write order (its `rowid`),
+        not in the order of ``params``. ``seq`` is AUTOINCREMENT, so insertion
+        order becomes recency, and ``grave`` breaks same-second ties on it -- one
+        delete batch stamps every tombstone with the same timestamp. Measured
+        failure of the naive version: ``prune`` passes its sessions newest-first,
+        so tombstones came out oldest-first within the batch and ``grave``
+        reported the oldest deletion as the newest.
         """
-        rows = [row for p in params for row in self._db.execute(select_sql, p).fetchall()]
-        if not rows:
+        selected_all: list[tuple[int, tuple[str, ...]]] = []
+        for param in params:
+            rowids = [
+                r[0]
+                for r in self._db.execute(
+                    select_sql.replace("SELECT *", "SELECT rowid", 1), param
+                ).fetchall()
+            ]
+            batch = self._db.execute(select_sql, param).fetchall()
+            if len(rowids) == len(batch):
+                selected_all.extend(zip(rowids, batch, strict=True))
+            else:
+                # Should not happen; fall back to caller order rather than lose
+                # rows, and let the transaction still commit.
+                selected_all.extend((i, row) for i, row in enumerate(batch))
+        if not selected_all:
             return 0
+        selected_all.sort(key=lambda pair: pair[0])
+        rows = [row for _, row in selected_all]
         now = datetime.now(UTC).isoformat(timespec="seconds")
         self._db.executemany(
             "INSERT OR REPLACE INTO graveyard"
@@ -1203,7 +1245,34 @@ class MemoryStore:
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [(*row, now, reason) for row in rows],
         )
+        self._enforce_graveyard_cap()
         return len(rows)
+
+    def _enforce_graveyard_cap(self) -> int:
+        """Expire the oldest tombstones once the archive passes GRAVEYARD_CAP.
+
+        An archive that grows without bound is a second copy of the store with
+        worse ergonomics: nothing reads it, and a user who prunes in a loop pays
+        for it on disk forever. The ceiling is a fixed count because both
+        size-derived formulas failed a measurement -- see GRAVEYARD_CAP.
+
+        ``rowid`` breaks ties on ``deleted_at``: timestamps have second precision
+        and one prune writes every tombstone in the same second, so ordering by
+        the timestamp alone is arbitrary (the same reason ``_reload`` orders by
+        rowid).
+
+        Returns how many rows were dropped.
+        """
+        held = self._db.execute("SELECT COUNT(*) FROM graveyard").fetchone()[0]
+        excess = held - GRAVEYARD_CAP
+        if excess <= 0:
+            return 0
+        self._db.execute(
+            "DELETE FROM graveyard WHERE seq IN ("
+            " SELECT seq FROM graveyard ORDER BY deleted_at ASC, seq ASC LIMIT ?)",
+            (excess,),
+        )
+        return excess
 
     def grave(self, *, limit: int = 50) -> list[dict[str, str]]:
         """What has been deleted, newest first, without restoring anything.
@@ -1216,7 +1285,7 @@ class MemoryStore:
         rows = self._db.execute(
             "SELECT id, session_id, role, content, deleted_at, reason,"
             " weight, accesses FROM graveyard"
-            " ORDER BY deleted_at DESC, rowid DESC LIMIT ?",
+            " ORDER BY deleted_at DESC, seq DESC LIMIT ?",
             (limit,),
         ).fetchall()
         return [
@@ -1256,23 +1325,30 @@ class MemoryStore:
             rows = self._db.execute("SELECT * FROM graveyard WHERE id = ?", (memory_id,)).fetchall()
         else:
             rows = self._db.execute(
-                "SELECT * FROM graveyard WHERE session_id = ? ORDER BY rowid", (session_id,)
+                "SELECT * FROM graveyard WHERE session_id = ? ORDER BY seq", (session_id,)
             ).fetchall()
         if not rows:
             return 0
 
         columns = [d[0] for d in self._db.execute("SELECT * FROM graveyard LIMIT 0").description]
-        keep = [i for i, name in enumerate(columns) if name not in ("deleted_at", "reason")]
+        # ``seq`` is the graveyard's own ordering key, not a column of memories.
+        keep = [i for i, name in enumerate(columns) if name not in ("deleted_at", "reason", "seq")]
         names = [columns[i] for i in keep]
         placeholders = ", ".join("?" for _ in keep)
         inserts = [tuple(row[i] for i in keep) for row in rows]
 
+        # ``rows`` holds full graveyard tuples, so the selector must be read from
+        # its declared column index -- row[0] is ``seq``, not ``id`` since the
+        # archive gained an ordering key.
+        seq_at = columns.index("seq")
         with self._db:
             self._db.executemany(
                 f"INSERT OR IGNORE INTO memories ({', '.join(names)}) VALUES ({placeholders})",
                 inserts,
             )
-            self._db.executemany("DELETE FROM graveyard WHERE id = ?", [(row[0],) for row in rows])
+            self._db.executemany(
+                "DELETE FROM graveyard WHERE seq = ?", [(row[seq_at],) for row in rows]
+            )
         self._reload()
         return len(inserts)
 
@@ -1291,6 +1367,10 @@ class MemoryStore:
             "turns": len(self),
             "sessions": self.sessions,
             "index_terms": len(self._index._df),
+            # Reported because a store whose only visible counts are live rows
+            # looks empty after a prune while hundreds of archived rows still
+            # hold disk. `grave` shows what they are (D-060).
+            "graveyard": self.graveyard_size(),
         }
 
     def search(
