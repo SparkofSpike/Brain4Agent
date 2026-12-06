@@ -23,3 +23,9 @@ AGENTS.md
 # Local memory stores: never publish private remembered context
 .neuralmemory/
 *.nm
+
+# Promo/marketing material (videos, frames, cover art, ad-hoc render scripts).
+# 722 MB, and the scripts hard-code local paths plus read another project's
+# .env for OPENAI_API_KEY -- neither belongs in a public retrieval library.
+# Moved outside the repository on 2026-12-06; see AGENTS.md for where.
+tools/promo/
