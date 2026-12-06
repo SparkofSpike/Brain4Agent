@@ -178,6 +178,36 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 CREATE INDEX IF NOT EXISTS idx_memories_session ON memories(session_id);
 CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at);
+-- Deleted rows land here instead of vanishing. Forgetting is meant to free the
+-- index, not to destroy the only copy of something a user might want back, and
+-- every delete path in this file used to be irreversible. The columns are the
+-- memories row verbatim plus why and when it went.
+CREATE TABLE IF NOT EXISTS graveyard (
+    id          TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL,
+    role        TEXT NOT NULL,
+    content     TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    tokens      TEXT NOT NULL DEFAULT '',
+    kind        TEXT NOT NULL DEFAULT 'raw',
+    importance  REAL NOT NULL DEFAULT 0.5,
+    entities    TEXT NOT NULL DEFAULT '',
+    source_text TEXT,
+    tags        TEXT NOT NULL DEFAULT '',
+    superseded_by TEXT,
+    refs        TEXT NOT NULL DEFAULT '',
+    fingerprint INTEGER NOT NULL DEFAULT 0,
+    accesses    INTEGER NOT NULL DEFAULT 0,
+    weight      REAL NOT NULL DEFAULT 0.5,
+    valid_from  TEXT NOT NULL DEFAULT '',
+    valid_to    TEXT,
+    known_from  TEXT NOT NULL DEFAULT '',
+    known_to    TEXT,
+    deleted_at  TEXT NOT NULL,
+    reason      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_graveyard_session ON graveyard(session_id);
+CREATE INDEX IF NOT EXISTS idx_graveyard_deleted ON graveyard(deleted_at);
 """
 
 
@@ -1048,7 +1078,8 @@ class MemoryStore:
         recent work is what they ask about 閳?a heuristic, and the simplest one
         that does not require scoring memories.
 
-        Returns the number of sessions removed.
+        Deleted rows are copied to ``graveyard`` first, so ``restore`` can bring
+        them back. Returns the number of sessions removed.
         """
         if keep_sessions < 1:
             raise ValueError("keep_sessions must be at least 1")
@@ -1064,6 +1095,11 @@ class MemoryStore:
         drop = [sid for sid, _ in rows[keep_sessions:]]
 
         with self._db:
+            self._archive(
+                "SELECT * FROM memories WHERE session_id = ?",
+                [(s,) for s in drop],
+                reason="prune",
+            )
             self._db.executemany("DELETE FROM memories WHERE session_id = ?", [(s,) for s in drop])
         self._reload()
         return len(drop)
@@ -1080,9 +1116,10 @@ class MemoryStore:
         was never retrieved and has decayed repeatedly is the one worth dropping,
         and one that keeps being retrieved never reaches the floor.
 
-        ``dry_run`` reports the count without deleting. Deleting is irreversible
-        and this is the kind of operation that should be looked at once before it
-        runs.
+        ``dry_run`` reports the count without deleting. Deleting frees the index
+        and is the kind of operation that should be looked at once before it runs.
+        It is not final: the rows are archived first, so ``restore`` can undo it
+        (D-060).
 
         ``max_fraction`` refuses a deletion that would take more than this share
         of the store, and is the second half of the same measured guard: a store
@@ -1112,18 +1149,132 @@ class MemoryStore:
                 "dry_run to see the count, or pass max_fraction=1.0 to override"
             )
         with self._db:
+            self._archive(
+                "SELECT * FROM memories WHERE id = ?",
+                [(m,) for m in victims],
+                reason="prune_by_weight",
+            )
             self._db.executemany("DELETE FROM memories WHERE id = ?", [(m,) for m in victims])
         self._reload()
         return len(victims)
 
     def forget_session(self, session_id: str) -> int:
-        """Delete a session. Returns how many turns were removed."""
+        """Delete a session. Returns how many turns were removed.
+
+        The rows are archived first; ``restore`` can bring the session back.
+        """
         with self._db:
+            self._archive(
+                "SELECT * FROM memories WHERE session_id = ?",
+                [(session_id,)],
+                reason="forget_session",
+            )
             cur = self._db.execute("DELETE FROM memories WHERE session_id = ?", (session_id,))
         removed = cur.rowcount or 0
         if removed:
             self._reload()
         return removed
+
+    # -- graveyard ---------------------------------------------------------
+
+    def _archive(
+        self,
+        select_sql: str,
+        params: list[tuple[str, ...]],
+        *,
+        reason: str,
+    ) -> int:
+        """Copy rows matching ``select_sql`` into ``graveyard``.
+
+        Called inside the same transaction as the DELETE it precedes, so a crash
+        cannot land between them. ``INSERT OR REPLACE`` because a restored memory
+        that is deleted again should keep one graveyard row, the latest.
+        """
+        rows = [row for p in params for row in self._db.execute(select_sql, p).fetchall()]
+        if not rows:
+            return 0
+        now = datetime.now(UTC).isoformat(timespec="seconds")
+        self._db.executemany(
+            "INSERT OR REPLACE INTO graveyard"
+            " (id, session_id, role, content, created_at, tokens,"
+            " kind, importance, entities, source_text, tags, superseded_by, refs,"
+            " fingerprint, accesses, weight, valid_from, valid_to,"
+            " known_from, known_to, deleted_at, reason)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(*row, now, reason) for row in rows],
+        )
+        return len(rows)
+
+    def grave(self, *, limit: int = 50) -> list[dict[str, str]]:
+        """What has been deleted, newest first, without restoring anything.
+
+        Answers "what did that prune actually take" after the fact. Reads the
+        graveyard table directly; nothing here touches the index.
+        """
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        rows = self._db.execute(
+            "SELECT id, session_id, role, content, deleted_at, reason,"
+            " weight, accesses FROM graveyard"
+            " ORDER BY deleted_at DESC, rowid DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "session_id": r[1],
+                "role": r[2],
+                "content": r[3],
+                "deleted_at": r[4],
+                "reason": r[5],
+                "weight": r[6],
+                "accesses": r[7],
+            }
+            for r in rows
+        ]
+
+    def graveyard_size(self) -> int:
+        return self._db.execute("SELECT COUNT(*) FROM graveyard").fetchone()[0]
+
+    def restore(self, *, session_id: str | None = None, memory_id: str | None = None) -> int:
+        """Put deleted memories back into the live table.
+
+        Pass exactly one of ``session_id`` (every archived turn from that session)
+        or ``memory_id``. The row is reinserted with its original id, timestamps,
+        tags, weight and access count, so a restored memory is the same memory
+        rather than a copy that has to earn its history again.
+
+        A row that is already live is skipped instead of duplicated: restoring
+        twice is not an error, it just does nothing the second time.
+
+        Returns how many memories came back.
+        """
+        if (session_id is None) == (memory_id is None):
+            raise ValueError("pass exactly one of session_id or memory_id")
+
+        if memory_id is not None:
+            rows = self._db.execute("SELECT * FROM graveyard WHERE id = ?", (memory_id,)).fetchall()
+        else:
+            rows = self._db.execute(
+                "SELECT * FROM graveyard WHERE session_id = ? ORDER BY rowid", (session_id,)
+            ).fetchall()
+        if not rows:
+            return 0
+
+        columns = [d[0] for d in self._db.execute("SELECT * FROM graveyard LIMIT 0").description]
+        keep = [i for i, name in enumerate(columns) if name not in ("deleted_at", "reason")]
+        names = [columns[i] for i in keep]
+        placeholders = ", ".join("?" for _ in keep)
+        inserts = [tuple(row[i] for i in keep) for row in rows]
+
+        with self._db:
+            self._db.executemany(
+                f"INSERT OR IGNORE INTO memories ({', '.join(names)}) VALUES ({placeholders})",
+                inserts,
+            )
+            self._db.executemany("DELETE FROM graveyard WHERE id = ?", [(row[0],) for row in rows])
+        self._reload()
+        return len(inserts)
 
     # -- read --------------------------------------------------------------
 
