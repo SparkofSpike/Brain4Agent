@@ -35,7 +35,9 @@ def test_a_plain_machine_path_is_refused() -> None:
 def test_the_repository_as_tracked_is_clean() -> None:
     """Every tracked file passes. If this fails, either fix the file or add a
     precise ALLOW entry -- never widen a whole file."""
-    out = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True)
+    out = subprocess.run(
+        ["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True
+    )
     problems: list[str] = []
     for path in out.stdout.split():
         full = ROOT / path
@@ -103,6 +105,7 @@ def test_the_ci_entry_point_is_clean() -> None:
         cwd=ROOT,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     assert result.returncode == 0, result.stderr
 

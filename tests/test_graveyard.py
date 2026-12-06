@@ -171,6 +171,11 @@ class TestCli:
                 [sys.executable, "-X", "utf8", "-m", "brain4agent", "--db", str(db), *args],
                 capture_output=True,
                 text=True,
+                # Without this, text=True decodes with the platform's locale. On
+                # a Windows runner that is cp1252, so the UTF-8 bytes of 部署目录
+                # arrive as éƒ¨ç½² and every assertion about output fails. The
+                # CLI writes UTF-8 regardless; the reader has to agree.
+                encoding="utf-8",
                 timeout=120,
             )
 
@@ -205,6 +210,7 @@ class TestCli:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=120,
         )
         assert result.returncode == 2
@@ -228,6 +234,7 @@ class TestCli:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=120,
         )
         assert result.returncode == 1
