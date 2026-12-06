@@ -29,3 +29,9 @@ AGENTS.md
 # .env for OPENAI_API_KEY -- neither belongs in a public retrieval library.
 # Moved outside the repository on 2026-12-06; see AGENTS.md for where.
 tools/promo/
+
+# Memory stores are user data, not source. A test that forgets tmp_path, or a
+# CLI run from the repo root, drops one here; none of it should be committable.
+*.db
+*.db-wal
+*.db-shm
