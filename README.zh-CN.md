@@ -143,7 +143,7 @@ $ brain4agent duplicates
 }}}
 ```
 
-十二个工具：
+十三个工具：
 
 | 工具 | 用途 |
 |---|---|
@@ -159,6 +159,7 @@ $ brain4agent duplicates
 | `b4a_duplicates` | 说出同一句话的记忆分组；只报数，从不合并 |
 | `b4a_grave` | 删掉了什么，按时间倒序，带原因与时间戳 |
 | `b4a_restore` | 把删掉的记忆放回去；撤销任何删除，保留原 id 与历史 |
+| `b4a_compact` | 回收删除后残留的磁盘空间；**不带 `apply` 就是空跑** |
 
 `b4a_forget_decayed` 拒绝一次删掉超过半个库，`decay` 会跳过被检索返回过的记忆 ——
 这两道守卫都是因为均匀衰减在默认参数下「45 次删光、44 次一条不删」（D-055、D-056）。
@@ -446,7 +447,7 @@ hit@10 已经饱和；只有 hit@1 和 MRR 有区分度。
 | 冲突消解 | **已实现。** `supersede(old, new)`；被替代的记忆不再出现。PrecisionMemBench 替代类别：3/3。 |
 | 写入侧去重 / 模式抽取 | **未实现。** 抽取功能存在（`remember()`），**默认关闭**（D-023）。重复由 `duplicates_of`（单条）和 `duplicate_groups`（整库，CLI `duplicates` / MCP `b4a_duplicates`）报出，从不合并（D-028、D-057）。 |
 | 多检索器融合 | **未实现。** 只有一个检索器：BM25。 |
-| 遗忘 / 归并 | **部分实现。** `prune(keep_sessions=N)` 按新近程度控制体积。`decay` 和 `prune_by_weight` 在 CLI（`decay`、`prune-by-weight`）和 MCP（`b4a_forget_decayed`）上都有，且都带守卫：`decay` 跳过被检索返回过的记忆，裁剪拒绝一次删掉超过半个库，所以 D-055 实测的「45 次删光」不会再发生。**默认空跑**，要 `--apply` / `apply: true` 才真删。**每一次删除都可撤销。** 三条删除路径都先归档整行，`grave` / `b4a_grave` 列出删了什么，`restore` / `b4a_restore` 把它连同原 id、权重、访问次数与标签放回去。归档最多留 1000 条、最旧优先过期（D-061），`stats` 会报出归档数量。归并仍然没有：没有任何东西做合并或摘要。 |
+| 遗忘 / 归并 | **部分实现。** `prune(keep_sessions=N)` 按新近程度控制体积。`decay` 和 `prune_by_weight` 在 CLI（`decay`、`prune-by-weight`）和 MCP（`b4a_forget_decayed`）上都有，且都带守卫：`decay` 跳过被检索返回过的记忆，裁剪拒绝一次删掉超过半个库，所以 D-055 实测的「45 次删光」不会再发生。**默认空跑**，要 `--apply` / `apply: true` 才真删。**每一次删除都可撤销。** 三条删除路径都先归档整行，`grave` / `b4a_grave` 列出删了什么，`restore` / `b4a_restore` 把它连同原 id、权重、访问次数与标签放回去。归档最多留 1000 条、最旧优先过期（D-061），`stats` 会报出归档数量。`compact` / `b4a_compact` 才真正把空间还给磁盘——删行从来不缩小文件（D-063）。归并仍然没有：没有任何东西做合并或摘要。 |
 | 跨会话聚合 | **部分实现。** `duplicates` / `b4a_duplicates` 把说同一句话的记忆按跨会话分组，全程零模型：真实库 2999 行里有 1013 行（33.8%）落在 45 组，最大一组 140 条副本。只报数，不合并。按主题的聚合仍然没有 —— 相似度聚类只能多捞 36 行，精确文本分组已是重复能支撑的全部（D-057）。 |
 | 主动召回 | **部分实现。** `recall-context` 供客户端 hook 使用；没有调度器。 |
 | 多模态 | **未实现。** |

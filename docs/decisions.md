@@ -4498,3 +4498,85 @@ complete, not verified as accurate. Nothing checks that
 every tool. A translation that mistranslates a capability row still passes. The
 four tables were compared by hand once, in this round; they will drift again,
 and only the tool list is protected.
+
+## D-063 Deleting rows never freed a byte, and the WAL was 17x the database
+
+**Context.** D-061 capped the graveyard at 1000 tombstones and closed with the
+honest note that nothing compacted it. That note was read as a disk-space
+triviality. Measured, it was not.
+
+A store of 300 rows pruned down to 5 held **4,415,040 bytes** on disk:
+
+```
+main    245,760
+-wal  4,128,272
+-shm     32,768
+```
+
+The database was 245 KB. The write-ahead log was 4.1 MB, seventeen times the
+data it described, because every one of the 295 deletes was still in it. And
+no command in the CLI or the MCP surface touched either file: `grep -i vacuum
+cli.py mcp_server.py` returned nothing.
+
+For a store whose whole premise is that forgetting is a feature, "forgetting
+costs you disk" is not a rounding error. A user pruning on a schedule watched
+the file grow.
+
+**Decision.** `store.compact()`, exposed as CLI `compact [--apply]` and MCP
+`b4a_compact {apply}`. It returns before/after bytes per file and a total.
+
+**Two statements, and neither works alone.** This is the part a reasonable
+first implementation gets wrong:
+
+- `VACUUM` alone changed the on-disk total by **zero bytes**. It rewrote the
+  pages, and every byte of the result went back into the log.
+- `wal_checkpoint(TRUNCATE)` alone empties the log and leaves the main file's
+  free pages exactly where they were.
+
+Together: 4,415,040 -> 401,408 bytes, **90.9% reclaimed**, with `restore`
+confirmed still working on the compacted store.
+
+**Order matters, and the wrong order was measured too.** Checkpointing first
+and then vacuuming left 1,042,576 bytes, because VACUUM's own output went into
+a log nothing truncated afterwards. So the sequence is VACUUM, then checkpoint.
+The reverse check that skips only the checkpoint produces a *negative*
+`reclaimed` -- VACUUM alone made the store larger.
+
+**What it measures.** `disk_bytes()` returns main, wal, shm and total. A
+"database size" that reads only the main file reports 245 KB where the user
+pays for 4.4 MB; the split is in the return value so no report can quietly
+understate it.
+
+**Refusing inside a transaction.** SQLite raises `cannot VACUUM from within a
+transaction`. The tempting workaround -- commit whatever is pending, then
+compact -- would silently publish someone else's half-finished write. The
+method raises `RuntimeError` instead, and the CLI exits 1 with the message.
+
+**Dry run by default, for a different reason than deletion.** Compaction is not
+destructive, but it holds a write lock and rewrites the whole file, and a model
+deciding to reclaim space on a large store mid-conversation is not a thing to
+do without a human saying so. Same default as `b4a_forget_decayed`, different
+hazard.
+
+**Evidence.** 13 tests in `tests/test_compact.py`. Every one measures the file
+rather than a return code, because an implementation that computes the numbers
+and changes nothing would pass any assertion on the payload. Three sabotages,
+each a plausible wrong version, were each verified to redden tests:
+
+- skip VACUUM -> `test_it_actually_shrinks_the_files`,
+  `test_apply_reclaims_and_says_how_much`, `test_apply_true_compacts` fail;
+- skip the checkpoint -> additionally `test_it_truncates_the_wal` fails and
+  `reclaimed` comes back negative;
+- skip both -> the same set fails.
+
+`test_restore_still_works_after_compaction` pins the property that makes
+compaction safe to offer: the archive survives it.
+
+No retrieval number moved: hit@1 0.9500 / MRR 0.9613, LoCoMo 0.7054 / 0.7921,
+PMB 42/43 and 74/77. 656 tests pass.
+
+**What this does not establish.** Nothing schedules it. A long-running store
+still grows until someone runs `compact`, and the tool is deliberately manual
+because compaction blocks other writers -- doing it behind the user's back
+during a conversation would trade disk for latency at the worst moment. The
+right automatic trigger is a maintenance window this library does not own.

@@ -15,10 +15,10 @@ The default integration. Any MCP client can load it:
 }}}
 ```
 
-Twelve tools: `b4a_remember`, `b4a_supersede`, `b4a_unsupersede`, `b4a_recall`,
+Thirteen tools: `b4a_remember`, `b4a_supersede`, `b4a_unsupersede`, `b4a_recall`,
 `b4a_ask`, `b4a_session`, `b4a_stats`, `b4a_reinforce`, `b4a_forget_decayed`,
-`b4a_duplicates`, `b4a_grave`, `b4a_restore`. The `b4a_` prefix keeps them from
-colliding with another memory server in the same client.
+`b4a_duplicates`, `b4a_grave`, `b4a_restore`, `b4a_compact`. The `b4a_` prefix
+keeps them from colliding with another memory server in the same client.
 
 Two of them delete memories and neither does so by default:
 `b4a_forget_decayed` is a dry run unless `apply: true`, and it refuses to

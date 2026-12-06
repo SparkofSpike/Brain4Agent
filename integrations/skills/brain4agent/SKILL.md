@@ -144,6 +144,9 @@ brain4agent --db <db> import conversations.jsonl
 - `b4a_restore` —— 把删掉的记忆放回去，`session_id` 与 `memory_id` 二选一。
   行带着原 id、权重、访问次数和标签回来，所以恢复的是同一条记忆，而不是一条
   需要重新积累历史的副本（D-060）。
+- `b4a_compact` —— 回收删除后残留的磁盘空间。删行不会缩小 SQLite 文件，WAL 模式下
+  删除还会堆在日志里，所以 prune 过的库可能比 prune 之前更大。报告前后字节与
+  回收量，**不带 `apply` 就是空跑**（D-063）。
 
 ```json
 {"mcpServers": {"brain4agent": {

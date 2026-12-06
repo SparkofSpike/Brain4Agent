@@ -152,7 +152,7 @@ different projects, so merging them is your call, not the tool's (D-028).
 }}}
 ```
 
-Twelve tools:
+Thirteen tools:
 
 | Tool | Purpose |
 |---|---|
@@ -168,6 +168,7 @@ Twelve tools:
 | `b4a_duplicates` | Groups of memories saying the same thing; reports, never merges |
 | `b4a_grave` | What has been deleted, newest first, with why and when |
 | `b4a_restore` | Put deleted memories back; undoes any delete, keeping id and history |
+| `b4a_compact` | Reclaim disk space left behind by deletions; **dry run unless `apply` is true** |
 
 `b4a_forget_decayed` refuses to delete more than half the store in one call, and
 `decay` skips any memory a search has returned -- both guards exist because
@@ -562,6 +563,13 @@ everything it ever dropped. `stats` reports the archived count next to the live
 ones, because a store that only counts live rows looks empty after a prune while
 the bytes are still there (D-061).
 
+`compact` gives the bytes back. Deleting rows never shrinks the SQLite file and
+in WAL mode the deletes sit in the log, so a pruned store can be *larger* than
+before -- measured, 300 rows pruned to 5 left 4.4 MB on disk of which 4.1 MB was
+WAL. `compact` / `b4a_compact` runs VACUUM then `wal_checkpoint(TRUNCATE)`; on
+that store it took the total to 401 KB, a 90.9% reduction. Either statement alone
+changed nothing. Dry run by default (D-063).
+
 **Still library-only:** `duplicates_of` has **zero** occurrences in `cli.py`
 and `mcp_server.py`. It answers "what looks like this one memory" and is not on
 the search path; the store-wide question goes through `duplicate_groups`.
@@ -595,7 +603,8 @@ refusals separating.
 multi-retriever fusion, a recall scheduler, query-time traversal across `refs`.
 Repetition is reported (`duplicates`) but not merged (D-057). The graveyard
 keeps at most 1000 tombstones; past that the oldest deletions are gone for good,
-so `restore` only reaches back that far (D-061).
+so `restore` only reaches back that far (D-061). `compact` is the only thing
+that shrinks the files -- deleting rows never does (D-063).
 
 **Measured and rejected:** query-time graph traversal (D-024), write-time
 extraction (D-023), chunking LoCoMo sessions for retrieval (D-037), running

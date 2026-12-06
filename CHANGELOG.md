@@ -8,6 +8,20 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `compact` (CLI) and `b4a_compact` (MCP) return disk space left behind by
+  deletions. Deleting rows never shrinks the SQLite file, and in WAL mode the
+  deletes accumulate in the log -- a pruned store can be *larger* than before it
+  was pruned. Measured: 300 rows pruned to 5 left 4,415,040 bytes on disk, of
+  which 4,128,272 were `-wal`; `VACUUM` alone changed the total by zero.
+
+- The two statements together took that store to 401,408 bytes, a 90.9%
+  reduction, and `restore` still worked afterwards. `VACUUM` then
+  `wal_checkpoint(TRUNCATE)`, in that order -- checkpointing first left 1,042,576
+  bytes behind because VACUUM writes to the log too. Refuses inside a
+  transaction rather than committing a pending write to proceed.
+
+### Fixed
+
 - `stats` (CLI and `b4a_stats`) reports how many memories are archived, printed
   only when non-zero. A store that counted live rows alone read as empty after a
   prune while the tombstones were still on disk (D-061).

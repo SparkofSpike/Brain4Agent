@@ -147,6 +147,11 @@ Ten tools:
   `memory_id`, not both. The row returns with its original id, weight, access
   count and tags, so a restored memory is the same memory rather than a copy
   that has to earn its history again (D-060).
+- **`b4a_compact`** — reclaim disk space left behind by deletions. Deleting
+  rows never shrinks the SQLite file, and in WAL mode the deletes accumulate in
+  the log, so a pruned store can be larger than before it was pruned. Reports
+  before/after bytes and bytes reclaimed; **dry run unless `apply` is true**
+  (D-063).
 
 ### Skill (no client restart)
 
