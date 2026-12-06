@@ -365,6 +365,9 @@ def cmd_stats(args: argparse.Namespace) -> int:
         print(f"terms    {st['index_terms']}")
         if st["graveyard"]:
             print(f"archived {st['graveyard']}  (deleted, see `grave`; restore with `restore`)")
+        hint = store.compaction_hint()
+        if hint:
+            print(f"compact  {hint['suggestion']}")
         print(f"db       {args.db}")
         return 0
     finally:

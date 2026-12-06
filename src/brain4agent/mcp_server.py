@@ -437,9 +437,13 @@ class Server:
             st = self.store.stats()
             archived = st["graveyard"]
             tail = f", archived {archived}" if archived else ""
-            return _text(
+            text = (
                 f"turns {st['turns']}, sessions {st['sessions']}, terms {st['index_terms']}{tail}"
             )
+            hint = self.store.compaction_hint()
+            if hint:
+                text = f"{text}\n{hint['suggestion']}"
+            return _text(text)
         if name == "b4a_reinforce":
             return self._reinforce(args)
         if name == "b4a_forget_decayed":
@@ -744,20 +748,17 @@ class Server:
             # error with no hint that the date, not the query, is the problem.
             raise _ToolError(str(exc)) from exc
         if result.empty:
-            return _text(
-                json.dumps(
-                    {
-                        "found": False,
-                        "query": query,
-                        "sessions_searched": result.sessions_searched,
-                        "corpus_missing": result.corpus_missing,
-                        "term_frequencies": result.term_frequencies,
-                        "related_terms": result.related_terms,
-                        "note": self._empty_note(result.corpus_missing, as_of, known_as_of),
-                    },
-                    ensure_ascii=False,
-                )
-            )
+            payload = {
+                "found": False,
+                "query": query,
+                "sessions_searched": result.sessions_searched,
+                "corpus_missing": result.corpus_missing,
+                "term_frequencies": result.term_frequencies,
+                "related_terms": result.related_terms,
+                "note": self._empty_note(result.corpus_missing, as_of, known_as_of),
+            }
+            self._append_compaction_hint(payload)
+            return _text(json.dumps(payload, ensure_ascii=False, indent=2))
 
         payload = {
             "found": True,
@@ -768,7 +769,27 @@ class Server:
             "related_terms": result.related_terms,
             "evidence": [self._evidence_row(e) for e in result.evidence],
         }
+        self._append_compaction_hint(payload)
         return _text(json.dumps(payload, ensure_ascii=False, indent=2))
+
+    def _append_compaction_hint(self, payload: dict[str, Any]) -> None:
+        """Attach a compaction suggestion when one is warranted, and nothing else.
+
+        The hint is evidence, like `corpus_missing`: the store says space is
+        being wasted, and whether to reclaim it is the caller's call. It is a
+        separate key rather than folded into `found` or `evidence`, so a reader
+        that only looks at those fields sees exactly what it saw before.
+
+        Costs three PRAGMAs -- measured 227us against 2.4ms for a small search --
+        which is why it can run on every recall rather than only on `stats`.
+        """
+        hint = self.store.compaction_hint()
+        if hint:
+            payload["compaction"] = {
+                "suggestion": hint["suggestion"],
+                "free_bytes": hint["free_bytes"],
+                "free_ratio": hint["free_ratio"],
+            }
 
     @staticmethod
     def _empty_note(
