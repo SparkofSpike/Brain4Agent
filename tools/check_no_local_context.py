@@ -75,15 +75,34 @@ RULES: list[tuple[str, re.Pattern[str]]] = [
     ),
 ]
 
-# Paths where a rule would fire but the match is legitimate: this file itself
-# describes the patterns, and the bench code documents nmem's public default
-# location.
-ALLOW: tuple[str, ...] = (
-    "tools/check_no_local_context.py",
-    "bench/nmem/README.md",
-    "bench/nmem/import_to_b4a.py",
-    "bench/nmem/prune_probe.py",
-    ".gitignore",
+# This file defines the patterns, so it necessarily contains them as literals.
+# It is the one file-level exemption; every other entry is per line.
+SELF = "tools/check_no_local_context.py"
+
+# Lines where a rule fires and the match is legitimate. Each entry is
+# (path, rule label, exact stripped line text). Exact text, not a pattern:
+# the point is that the *known-good* line is exempt and nothing else in that
+# file is. Adding a real leak to one of these files is still caught -- the
+# whole-file exemption this list used to be would have hidden it.
+ALLOW: tuple[tuple[str, str, str], ...] = (
+    (
+        "bench/nmem/README.md",
+        "private memory store",
+        "`~/.neuralmemory/brains/default.db`, copied and never opened for writing. 2925",
+    ),
+    (
+        "bench/nmem/import_to_b4a.py",
+        "private memory store",
+        'DEFAULT_DB = os.path.expanduser(r"~\\.neuralmemory\\brains\\default.db")',
+    ),
+    (
+        "bench/nmem/prune_probe.py",
+        "private memory store",
+        'DEFAULT_DB = os.path.expanduser(r"~\\.neuralmemory\\brains\\default.db")',
+    ),
+    (".gitignore", "private memory store", ".neuralmemory/"),
+    # Synthetic corpus for the scale probe: invented directories, not a machine.
+    ("bench/zh/scale_probe.py", "home directory with a username", '"/home/deploy/x",'),
 )
 
 # Generated / vendored trees that are never source.
@@ -101,15 +120,42 @@ def staged_files() -> list[str]:
     return [line for line in out.stdout.splitlines() if line]
 
 
+def tracked_files() -> list[str]:
+    out = subprocess.run(
+        ["git", "ls-files"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [line for line in out.stdout.splitlines() if line]
+
+
 def scan(path: str, text: str) -> list[tuple[int, str, str]]:
-    if path in ALLOW:
+    if path == SELF:
         return []
     hits: list[tuple[int, str, str]] = []
     for lineno, line in enumerate(text.splitlines(), 1):
         for label, pattern in RULES:
-            if pattern.search(line):
-                hits.append((lineno, label, line.strip()[:140]))
+            if not pattern.search(line):
+                continue
+            if _is_allowed(path, label, line):
+                continue
+            hits.append((lineno, label, line.strip()[:140]))
     return hits
+
+
+def _is_allowed(path: str, label: str, line: str) -> bool:
+    """True when this exact (file, rule, line text) triple is known-good.
+
+    Exact text rather than a pattern: a file that legitimately names one public
+    default path stays scanned everywhere else.
+    """
+    stripped = line.strip()
+    return any(
+        path == allowed_path and label == allowed_label and stripped == allowed_line
+        for allowed_path, allowed_label, allowed_line in ALLOW
+    )
 
 
 def _scan_paths(paths: list[Path], label: str) -> list[str]:
@@ -121,7 +167,14 @@ def _scan_paths(paths: list[Path], label: str) -> list[str]:
             text = full.read_text("utf-8")
         except (UnicodeDecodeError, OSError):
             continue
-        rel = full.as_posix()
+        # ALLOW and SELF are keyed on repo-relative posix paths. Passing an
+        # absolute one here made every entry dead on this code path -- the
+        # whole-file skip had the same bug, which is why the old hook only ever
+        # matched when git handed it a relative name.
+        try:
+            rel = full.resolve().relative_to(ROOT).as_posix()
+        except ValueError:
+            rel = full.as_posix()
         for lineno, kind, line in scan(rel, text):
             problems.append(f"  {rel}:{lineno}  [{kind}]  {line}")
     return problems
@@ -160,14 +213,21 @@ def main(argv: list[str]) -> int:
         hook = ROOT / ".git" / "hooks" / "pre-commit"
         hook.parent.mkdir(parents=True, exist_ok=True)
         hook.write_text(
-            "#!/bin/sh\n"
-            'exec python -m tools.check_no_local_context "$@"\n',
+            '#!/bin/sh\nexec python -m tools.check_no_local_context "$@"\n',
             encoding="utf-8",
             newline="\n",
         )
         hook.chmod(0o755)
         print(f"installed {hook}")
         return 0
+
+    if "--scan-tracked" in argv:
+        # What CI runs. `--scan-dir .` also walks .git and any local state a
+        # developer happens to have (a private memory store, agent transcripts),
+        # so it fails on a clean checkout's neighbours rather than on the code.
+        # Tracked files are exactly what would ship.
+        problems = _scan_paths([ROOT / p for p in tracked_files()], "tracked files")
+        return _report(problems, "tracked files")
 
     if "--scan-dir" in argv:
         i = argv.index("--scan-dir")

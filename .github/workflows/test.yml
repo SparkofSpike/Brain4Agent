@@ -38,6 +38,14 @@ jobs:
           python -m ruff check src bench tests
           python -m ruff format --check src bench tests
 
+      - name: No machine-local content
+        # .git/hooks/pre-commit runs this locally but is not distributed by
+        # cloning, and --no-verify skips it. A contributor without the hook, or
+        # one in a hurry, would land a drive-letter path or a private store in a
+        # published package. Until now only release.yml ran the scan, so a leak
+        # reached main and waited for the next tag to be refused.
+        run: python -m tools.check_no_local_context --scan-tracked
+
       - name: Test
         # The encoding matrix lives in tests/test_mcp_server.py, which starts
         # real subprocesses under utf-8, cp936 and ascii. It runs here rather
