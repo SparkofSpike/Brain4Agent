@@ -4437,3 +4437,64 @@ No retrieval number moved: hit@1 0.9500 / MRR 0.9613, PMB 42/43 and 74/77.
 as a bounded one -- the same honesty D-055 records about the decay factor. A
 store with much shorter memories could afford a larger archive, and one with
 very long ones should probably use a smaller cap than the constant allows.
+
+## D-062 The tool-list check only read English, so three translations drifted
+
+**Context.** Two commits before this one, `tests/test_docs_tool_list.py` was
+written because the MCP tool list had drifted once already. It read four
+documents: the English README, `FOR_AGENTS.md`, `integrations/README.md`, and
+the skill. That list looks complete, and it was not.
+
+`b4a_grave` and `b4a_restore` shipped in 0.3.0. The English README was updated.
+`README.zh-CN.md`, `README.ja.md` and `README.ko.md` each still said "ten
+tools" and listed ten, because the test never opened them. Measured: all three
+were two tools behind, and the gap had survived a release.
+
+The same round turned up two more stale statements that no test could have
+caught, because they are prose rather than lists:
+
+- `AGENTS.md` still said `graveyard` had no expiry and no compaction, which
+  D-061 had just made false -- it now caps at 1000 and expires oldest first.
+- The three translated capability tables described forgetting without the undo
+  path D-060 added, so a reader of those pages was told deletion is final.
+
+**Decision.** Three changes, each aimed at the failure it actually had.
+
+1. **Every README is checked, and the set is discovered, not hand-listed.**
+   `TOOL_LISTING_DOCS` now includes the three translations, and
+   `test_every_readme_is_covered` globs `README*.md` and fails if any file on
+   disk is not in the list. A hand-kept list is exactly what failed here: it was
+   correct the day it was written and silently incomplete the day a translation
+   was added. `test_the_listed_documents_all_exist` covers the opposite mistake,
+   a renamed file dropping quietly out of the check.
+
+2. **The capability tables are brought back in line.** All three now say
+   deletion is reversible, name `grave`/`restore`, and state the 1000-row cap and
+   the archived count in `stats`. This is prose, so no test enforces it -- the
+   honest statement is that it needed a human to compare four tables, which is
+   what happened.
+
+3. **`AGENTS.md` is corrected** where it claimed the archive never expires.
+
+**Why not test everything.** A test can assert that a list is complete because a
+list is a fact with a shape. A capability table asserting "Partial, with these
+caveats" is a translation of a design decision, and there is no mechanical way
+to compare a Japanese sentence with an English one and decide they say the same
+thing. Over-testing prose would produce a test that passes on any prose.
+
+**Evidence.** The widened test is verified to fail: removing the two tool rows
+from `README.zh-CN.md` reddens
+`test_doc_lists_every_tool[README.zh-CN.md]` with
+`omits ['b4a_grave', 'b4a_restore']`. With the rows restored, nine tests pass.
+
+`test_every_readme_is_covered` would have failed on the state this decision
+found: three files on disk, none in the list. It was written after the fix, so
+that specific red was not observed -- what was observed is the tool-omission
+red above, which is the primary guard.
+
+**What this does not establish.** The translations are now structurally
+complete, not verified as accurate. Nothing checks that
+`README.ja.md`'s prose says the same thing as `README.md`'s, only that it names
+every tool. A translation that mistranslates a capability row still passes. The
+four tables were compared by hand once, in this round; they will drift again,
+and only the tool list is protected.
