@@ -8,6 +8,18 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `stats` and `recall` return a `compaction` key when the store is carrying
+  enough free pages to be worth rewriting: at least 30% free and at least
+  256 KB. The CLI `stats` prints the same sentence. Nothing runs automatically
+  -- the hint is evidence and the call is the caller's (D-064).
+
+- The signal is SQLite's freelist, not the WAL. Measured on a store that never
+  deleted a row: it reaches 4,132,392 bytes of WAL from ordinary writes because
+  `wal_autocheckpoint` (1000 pages) bounds it there, while `freelist_count` stays
+  0. A WAL-based hint would fire on every healthy store; after pruning 3000 rows
+  to 50 the freelist held 853 of 1072 pages (79.6%, 3.49 MB), which is the space
+  `compact` actually returns.
+
 - `compact` (CLI) and `b4a_compact` (MCP) return disk space left behind by
   deletions. Deleting rows never shrinks the SQLite file, and in WAL mode the
   deletes accumulate in the log -- a pruned store can be *larger* than before it

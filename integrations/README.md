@@ -26,6 +26,9 @@ remove more than half the store in one call (D-055, D-056). Every delete is
 archived first, so `b4a_grave` shows what went and `b4a_restore` puts it back --
 forgetting releases the index rather than destroying the only copy.
 
+`b4a_stats` and `b4a_recall` return a `compaction` key when free pages are worth
+reclaiming. Nothing runs automatically (D-064).
+
 Requires `pip install -e ".[precise]"` (or `pip install Brain4Agent[precise]`
 once published).
 

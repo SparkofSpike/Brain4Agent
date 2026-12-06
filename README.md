@@ -570,6 +570,15 @@ WAL. `compact` / `b4a_compact` runs VACUUM then `wal_checkpoint(TRUNCATE)`; on
 that store it took the total to 401 KB, a 90.9% reduction. Either statement alone
 changed nothing. Dry run by default (D-063).
 
+**The store tells you when it is worth running.** `stats` and `recall` return a
+`compaction` key when the file is carrying enough free pages to be worth a
+rewrite -- at least 30% free *and* at least 256 KB. The signal is SQLite's
+freelist, not the WAL: a store that has never deleted anything reaches 4.1 MB of
+WAL from ordinary writes, because `wal_autocheckpoint` bounds it there, so a
+hint keyed on WAL size would fire on every healthy store. A store that only ever
+writes sits at freelist 0. Nothing runs automatically; the hint is evidence and
+the call is yours (D-064).
+
 **Still library-only:** `duplicates_of` has **zero** occurrences in `cli.py`
 and `mcp_server.py`. It answers "what looks like this one memory" and is not on
 the search path; the store-wide question goes through `duplicate_groups`.

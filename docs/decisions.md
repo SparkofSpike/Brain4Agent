@@ -4580,3 +4580,93 @@ still grows until someone runs `compact`, and the tool is deliberately manual
 because compaction blocks other writers -- doing it behind the user's back
 during a conversation would trade disk for latency at the worst moment. The
 right automatic trigger is a maintenance window this library does not own.
+
+## D-064 The store suggests compaction, because the WAL was the wrong signal
+
+**Context.** D-063 shipped `compact` and closed by admitting nothing called it.
+The user proposed the obvious fix: have the tool say when compaction is worth
+running, and leave the decision to the caller.
+
+**The signal that looked right was wrong.** The first candidate was the WAL,
+since D-063's headline measurement was 4.1 MB of `-wal` against a 245 KB
+database. Measured on a store that had never deleted a row:
+
+```
+after 50 writes     wal =   955,872
+after 200 writes    wal = 3,666,832
+after 500 writes    wal = 4,132,392
+after 1000 writes   wal = 4,140,632
+after 2000 writes   wal = 4,140,632
+```
+
+The WAL plateaus at 4.13 MB because `wal_autocheckpoint` is 1000 pages: it is
+bounded by design, and it is that size on a perfectly healthy store. A hint
+keyed on WAL size would fire on every store that had ever been written to,
+which is the definition of a useless warning.
+
+**The signal that is the thing itself.** SQLite's freelist: pages the file
+reserves and no row uses. Those are exactly the bytes `compact` returns.
+
+```
+never-deleted store, 600 writes      freelist 0 of 199 pages  (0.0%)
+3000 rows pruned to 50               freelist 853 of 1072    (79.6%, 3.49 MB)
+after compact                         freelist 0
+real store, 2988 rows, never pruned   freelist 0
+```
+
+Zero false positives on the two stores that needed nothing, a clear signal on
+the one that did.
+
+**Decision.** `store.compaction_hint()` returns `None` or a dict with
+`free_bytes`, `free_ratio`, `free_pages`, `page_count` and a sentence. Both
+thresholds must hold: **at least 30% of pages free AND at least 256 KB of
+them.**
+
+The ratio alone fires on a tiny store that deleted a few rows. The byte floor
+alone fires on a huge store with a little slack. Measured across sizes:
+
+```
+  rows  keep  free_ratio  free_bytes
+   100    10       31.1%      0.05 MB
+   300    30       39.7%      0.20 MB
+  1000   100       42.5%      0.66 MB
+  3000   300       74.1%      3.43 MB
+```
+
+A 1 MB floor was tried first and would have stayed silent on the 1000-row case
+at 0.66 MB -- a store that had legitimately dropped 90% of itself. 256 KB is
+the smallest floor that still ignores the 100-row case.
+
+**It surfaces, it does not act.** `b4a_stats`, `b4a_recall` (both the found and
+empty paths) and CLI `stats` include it. **Nothing calls `compact`.** This is
+the same split as `corpus_missing` (D-018): the store reports a fact, the caller
+decides what it means. The user asked for the suggestion specifically instead of
+automatic compaction, and the reason it is the right shape is that compaction
+holds a write lock and rewrites the file -- doing that mid-conversation would
+trade latency for disk at the worst moment.
+
+The hint is a separate JSON key, so a reader that only inspects `found` and
+`evidence` sees byte-identical output to before. Verified by a test that
+compares a query's ids and scores with the hint present and absent.
+
+**Cost.** Three PRAGMAs, measured 227us against 2.4ms for a small search -- 9%
+of a query, which is why it can run on every recall rather than only on `stats`.
+
+**Evidence.** 15 tests in `tests/test_compaction_hint.py`. Sabotage-verified:
+
+- threshold set unreachable -> 8 tests fail;
+- byte floor set to 0 -> the small-store test fails;
+- ratio set to 0 -> **nothing fails, and that is correct**: a never-deleted
+  store has freelist 0, so the comparison cannot fire. A first version of this
+  decision treated that as a gap and hunted for a test to catch it; the
+  measurement showed the worry was misplaced, and `test_writes_alone_leave_the
+  _freelist_empty` now pins the property that makes it safe.
+
+No retrieval number moved: hit@1 0.9500 / MRR 0.9613, LoCoMo 0.7054 / 0.7921,
+PMB 42/43 and 74/77.
+
+**What this does not establish.** The thresholds are chosen, not fitted; 30% and
+256 KB are where the measured cases separate, not where an optimum lives. A
+store with very large records could want a different floor. And the hint reaches
+an agent only if its client shows it the tool result -- a client that renders
+`found` and drops unknown keys will never surface the suggestion.

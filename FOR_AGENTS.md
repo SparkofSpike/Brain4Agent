@@ -153,6 +153,14 @@ Ten tools:
   before/after bytes and bytes reclaimed; **dry run unless `apply` is true**
   (D-063).
 
+`b4a_stats` and `b4a_recall` also return a `compaction` key when the file is
+carrying enough free pages to be worth rewriting -- at least 30% free and at
+least 256 KB. The signal is SQLite's freelist (`PRAGMA freelist_count`), not the
+WAL: a store that has never deleted anything reaches 4.1 MB of WAL from ordinary
+writes because `wal_autocheckpoint` bounds it there, so a WAL-based hint would
+fire on every healthy store. Nothing runs automatically; the hint is evidence
+and the call is yours (D-064).
+
 ### Skill (no client restart)
 
 If copying a directory is easier than editing `mcp.json`:
