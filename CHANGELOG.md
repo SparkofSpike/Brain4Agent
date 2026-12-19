@@ -6,6 +6,8 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
 ### Added
 
 - `stats` and `recall` return a `compaction` key when the store is carrying
@@ -43,14 +45,22 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   collapses exactly when the archive fills, and a cap on the historical maximum
   grows with the archive it is meant to bound (D-061).
 
-### Fixed
-
 - `grave` reported the *oldest* deletion in a batch as the newest. One prune
   stamps every tombstone with the same second, so ordering fell back to a
   sequence column that was written in the caller's session order -- which `prune`
   builds newest-first. Tombstones are now inserted in the source table's write
   order, and `seq` is an AUTOINCREMENT key so a deleted-and-rearchived row always
   sorts last (D-061).
+
+- The tool-list check only read the English README, so `README.zh-CN.md`,
+  `README.ja.md` and `README.ko.md` still listed ten tools after `b4a_grave`
+  and `b4a_restore` shipped in 0.3.0. The check now discovers every
+  `README*.md` and fails if one is uncovered (D-062).
+
+- Tests read CLI output as UTF-8 explicitly. `subprocess.run(..., text=True)`
+  without `encoding` decoded with the platform locale, which is cp1252 on the
+  Windows CI runner, so Chinese output failed there while passing locally; a
+  source check now rejects any text-mode subprocess call that omits the codec.
 
 ## [0.3.0] - 2026-12-06
 
