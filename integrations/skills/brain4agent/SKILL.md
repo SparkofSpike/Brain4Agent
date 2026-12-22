@@ -116,15 +116,18 @@ brain4agent --db <db> import conversations.jsonl
 不需要 CLI 时可以配成 MCP server，一共十个工具：
 
 - `b4a_remember` —— 存一轮对话，返回 session id；`valid_from` / `known_from`
-  分别是「何时为真」与「何时得知」。
+  分别是「何时为真」与「何时得知」。`writer` 是你自己的 agent 名（默认按你署名的名字填），
+  供多 agent 共用的库分辨每条记忆是谁写的。
 - `b4a_recall` —— 检索；`as_of` 问那一刻是否成立，`known_as_of` 问那一刻
-  是否已被相信，两者同时给出则要求既为真、也已被知道。
+  是否已被相信，两者同时给出则要求既为真、也已被知道。`writers` 可只留指定
+  agent 写的记忆（精确匹配 writer 列）。
 - `b4a_ask` —— 检索并直接作答，要 `BRAIN4AGENT_LLM_KEY`，没配就明说没模型。
 - `b4a_session` —— 按 id 读一整条会话。
 - `b4a_supersede` —— 把一个旧记忆指向它的更正；`valid_to` / `known_to` 可在
   事实比记录更早改变时显式指定。
 - `b4a_unsupersede` —— 撤销那条替代链接。
-- `b4a_stats` —— 轮/会话/词计数，用来确认连的是哪个文件。
+- `b4a_stats` —— 轮/会话/词计数，用来确认连的是哪个文件；另带一行 `writers:`
+  按写入者统计（无名行算作 `(unnamed)`）。
 - `b4a_reinforce` —— 抬一条记忆的权重（一步 +0.03），只收 `memory_id`。
   server 环境里设 `BRAIN4AGENT_REINFORCE=1` 时，检索自己会调它 —— 权重
   才会跟着「实际被用过的记忆」变化，而不是永远停在 0.5。

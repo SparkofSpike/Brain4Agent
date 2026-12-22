@@ -64,6 +64,7 @@ def cmd_add(args: argparse.Namespace) -> int:
                 tags=tuple(args.tags),
                 valid_from=args.valid_from,
                 known_from=args.known_from,
+                writer=args.writer,
             )
         except ValueError as exc:
             return _bad_value(exc)
@@ -95,6 +96,7 @@ def cmd_remember(args: argparse.Namespace) -> int:
                 tags=tuple(args.tags),
                 valid_from=args.valid_from,
                 known_from=args.known_from,
+                writer=args.writer,
             )
         except ValueError as exc:
             return _bad_value(exc)
@@ -116,7 +118,12 @@ def cmd_remember(args: argparse.Namespace) -> int:
 def cmd_exchange(args: argparse.Namespace) -> int:
     store = _open(args)
     try:
-        sid = store.add_exchange(user=args.user, assistant=args.assistant, session_id=args.session)
+        sid = store.add_exchange(
+            user=args.user,
+            assistant=args.assistant,
+            session_id=args.session,
+            writer=args.writer,
+        )
         print(f"stored exchange in session {sid}")
         return 0
     finally:
@@ -159,40 +166,70 @@ def cmd_recall_context(args: argparse.Namespace) -> int:
         return 0
 
     store = _open(args)
-    blocks: list[str] = []
     try:
-        result = store.search(prompt, top_k=args.top_k, tags=tuple(args.tags) or None)
-        if result.empty:
-            return 0
-
-        header = (
-            "## Possibly relevant memory\n\n"
-            "Excerpts from earlier sessions on this machine, retrieved by keyword\n"
-            "match. They may be about a different task. Use them only if they help,\n"
-            "and say when you are relying on one.\n"
+        block = _recall_block(
+            store,
+            prompt,
+            top_k=args.top_k,
+            max_chars=args.max_chars,
+            tags=tuple(args.tags) or None,
+            writers=tuple(args.writer) or None,
         )
-        used = len(header)
-        for e in result.evidence:
-            text = store.session_text(e.session_id).strip()
-            if not text:
-                continue
-            block = f"\n[{e.session_id} · coverage {e.coverage:.2f}]\n{text}"
-            if used + len(block) > args.max_chars:
-                remaining = args.max_chars - used
-                if remaining < 200:
-                    break
-                block = block[:remaining] + "\n…"
-            blocks.append(block)
-            used += len(block)
-            if used >= args.max_chars:
-                break
     finally:
         store.close()
 
-    if not blocks:
-        return 0
-    sys.stdout.write(header + "".join(blocks) + "\n")
+    if block:
+        sys.stdout.write(block + "\n")
     return 0
+
+
+RECALL_HEADER = (
+    "## Possibly relevant memory\n\n"
+    "Excerpts from earlier sessions on this machine, retrieved by keyword\n"
+    "match. They may be about a different task. Use them only if they help,\n"
+    "and say when you are relying on one.\n"
+)
+
+
+def _recall_block(
+    store: MemoryStore,
+    prompt: str,
+    *,
+    top_k: int,
+    max_chars: int,
+    tags: tuple[str, ...] | None = None,
+    writers: tuple[str, ...] | None = None,
+) -> str:
+    """The injectable memory block for a prompt, or the empty string.
+
+    Used by ``recall-context``. Returns ``""`` whenever there is nothing worth
+    saying, which is the common case -- a block emitted every turn teaches the
+    model to skip it.
+    """
+    result = store.search(prompt, top_k=top_k, tags=tags, writers=writers)
+    if result.empty:
+        return ""
+
+    blocks: list[str] = []
+    used = len(RECALL_HEADER)
+    for e in result.evidence:
+        text = store.session_text(e.session_id).strip()
+        if not text:
+            continue
+        block = f"\n[{e.session_id} · coverage {e.coverage:.2f}]\n{text}"
+        if used + len(block) > max_chars:
+            remaining = max_chars - used
+            if remaining < 200:
+                break
+            block = block[:remaining] + "\n…"
+        blocks.append(block)
+        used += len(block)
+        if used >= max_chars:
+            break
+
+    if not blocks:
+        return ""
+    return RECALL_HEADER + "".join(blocks)
 
 
 def cmd_search(args: argparse.Namespace) -> int:
@@ -203,6 +240,7 @@ def cmd_search(args: argparse.Namespace) -> int:
                 args.query,
                 top_k=args.top_k,
                 tags=tuple(args.tags) or None,
+                writers=tuple(args.writer) or None,
                 as_of=args.as_of,
                 known_as_of=args.known_as_of,
             )
@@ -218,8 +256,10 @@ def cmd_search(args: argparse.Namespace) -> int:
 
         print(describe(result))
         for e in result.evidence:
+            matched = store.memory(e.matched_memory_id or e.memory.id) or e.memory
+            who = f"  writer={matched.writer}" if matched.writer else ""
             print()
-            print(f"--- {e.session_id}  score={e.score:.2f}  coverage={e.coverage:.2f} ---")
+            print(f"--- {e.session_id}  score={e.score:.2f}  coverage={e.coverage:.2f}{who} ---")
             if e.missing_terms:
                 print(f"this session lacks: {', '.join(e.missing_terms)}")
             print(store.session_text(e.session_id))
@@ -363,6 +403,10 @@ def cmd_stats(args: argparse.Namespace) -> int:
         print(f"turns    {st['turns']}")
         print(f"sessions {st['sessions']}")
         print(f"terms    {st['index_terms']}")
+        counts = store.writer_counts()
+        if counts:
+            by = ", ".join(f"{name or '(unnamed)'}={n}" for name, n in counts.items())
+            print(f"writers  {by}")
         if st["graveyard"]:
             print(f"archived {st['graveyard']}  (deleted, see `grave`; restore with `restore`)")
         hint = store.compaction_hint()
@@ -602,6 +646,15 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--role", default="user", choices=["user", "assistant", "system"])
     a.add_argument("--tag", action="append", dest="tags", default=[], help="label; repeatable")
     a.add_argument(
+        "--writer",
+        default="",
+        metavar="NAME",
+        help=(
+            "who is writing this: the calling agent's own name, e.g. "
+            "'SpikeBot 000(CodeWhale-LOCAL)'; default is your own name"
+        ),
+    )
+    a.add_argument(
         "--valid-from",
         dest="valid_from",
         default=None,
@@ -630,6 +683,15 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--role", default="user", choices=["user", "assistant", "system"])
     r.add_argument("--tag", action="append", dest="tags", default=[], help="label; repeatable")
     r.add_argument(
+        "--writer",
+        default="",
+        metavar="NAME",
+        help=(
+            "who is writing this: the calling agent's own name, e.g. "
+            "'SpikeBot 000(CodeWhale-LOCAL)'; default is your own name"
+        ),
+    )
+    r.add_argument(
         "--valid-from",
         dest="valid_from",
         default=None,
@@ -655,12 +717,29 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("user")
     e.add_argument("assistant")
     e.add_argument("--session", "-s", default=None)
+    e.add_argument(
+        "--writer",
+        default="",
+        metavar="NAME",
+        help=(
+            "who is writing this: the calling agent's own name, e.g. "
+            "'SpikeBot 000(CodeWhale-LOCAL)'; default is your own name"
+        ),
+    )
     e.set_defaults(func=cmd_exchange)
 
     s = sub.add_parser("search", help="search and show evidence")
     s.add_argument("query")
     s.add_argument("--top-k", "-k", type=int, default=3)
     s.add_argument("--tag", action="append", dest="tags", default=[], help="filter; repeatable")
+    s.add_argument(
+        "--writer",
+        action="append",
+        dest="writer",
+        default=[],
+        metavar="NAME",
+        help="only memories written by this agent; repeatable; exact match",
+    )
     s.add_argument(
         "--as-of",
         dest="as_of",
@@ -689,6 +768,14 @@ def build_parser() -> argparse.ArgumentParser:
     rc.add_argument("--top-k", "-k", type=int, default=3)
     rc.add_argument("--max-chars", type=int, default=1500)
     rc.add_argument("--tag", action="append", dest="tags", default=[])
+    rc.add_argument(
+        "--writer",
+        action="append",
+        dest="writer",
+        default=[],
+        metavar="NAME",
+        help="only memories written by this agent; repeatable; exact match",
+    )
     rc.set_defaults(func=cmd_recall_context)
 
     q = sub.add_parser("ask", help="retrieve and answer in one step")

@@ -6,6 +6,29 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Memories now record who wrote them: a `writer` column holding the calling
+  agent's own name (`SpikeBot 000(CodeWhale-LOCAL)`, `SpikeBot
+  007(OpenDesign-LOCAL)`, ...). `b4a_remember` accepts `writer` and its schema
+  tells the model to default it to its own name; the MCP server falls back to
+  `BRAIN4AGENT_WRITER` when the caller omits it (empty by default). The CLI
+  gets `--writer` on `add`, `remember` and `exchange`. `b4a_recall` evidence
+  rows, `b4a_session` turns and `b4a_grave` rows report it back (D-065).
+
+- Filter and count by writer: `search(writers=[...])` keeps only memories
+  written by the named agents (exact match; unnamed memories never match a
+  named one), exposed as `writers` on `b4a_recall` and as repeatable
+  `--writer` on CLI `search` and `recall-context`. `store.writer_counts()`
+  returns live memories per writer; `b4a_stats` and CLI `stats` print a
+  `writers:` breakdown with unnamed rows as `(unnamed)`, and CLI `search`
+  shows `writer=...` on evidence headers.
+
+- The writer is a plain column, not a tag: agent names contain a space, and
+  tags forbid spaces. The `graveyard` table mirrors the column so delete and
+  restore keep it, and existing databases gain it through the normal
+  `_migrate` path with an empty value -- no guessed provenance.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

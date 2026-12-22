@@ -4670,3 +4670,63 @@ PMB 42/43 and 74/77.
 store with very large records could want a different floor. And the hint reaches
 an agent only if its client shows it the tool result -- a client that renders
 `found` and drops unknown keys will never surface the suggestion.
+
+## D-065 Memories record who wrote them
+
+**Context.** One store is shared by several agents -- this machine's CodeWhale
+(`SpikeBot 000(CodeWhale-LOCAL)`), OpenDesign (`SpikeBot 007(OpenDesign-LOCAL)`),
+the QQ gateway and so on. A reader looking at a remembered claim could not tell
+whose claim it was: the `role` column says user/assistant, not which agent was
+speaking.
+
+**Decision.** Every memory carries a `writer` column: the calling agent's own
+name, filled by the caller. `b4a_remember` takes a `writer` string argument
+whose schema description tells the model to default it to its own name (the
+same one it signs with). When the caller omits it, the MCP server falls back to
+the `BRAIN4AGENT_WRITER` environment variable -- empty by default, so nothing
+changes for existing callers. The CLI gets `--writer` on `add`, `remember` and
+exchange. `MemoryStore.add()` / `remember()` / `remember_exchange()` /
+`add_exchange()` all take `writer: str = ""` and thread it through, so a
+distilled memory and every raw turn of a failed extraction keep the same writer.
+
+**A plain column, not a tag.** The obvious shortcut was `writer:` as a tag,
+matching `date:` / `kind:` / `project:` (D-040). That fails on the first real
+name: `SpikeBot 007(OpenDesign-LOCAL)` contains a space, and `add()` rejects any
+tag with a space (it would corrupt the space-joined `tags` column). The writer is
+its own column, surfaced in `b4a_recall` evidence rows, `b4a_session` turns and
+`b4a_grave` rows.
+
+**The graveyard mirrors it.** `_archive` writes an explicit column list and
+`restore` re-inserts by name, so the `graveyard` table gains the same `writer`
+column and `_migrate` adds it to both tables (`ALTER TABLE ... DEFAULT ''`).
+Rows written or archived before the column existed keep an empty writer rather
+than a guessed one.
+
+**Empty is honest.** A caller that passes no writer gets `writer == ""` -- the
+store records what it was told and nothing more. Existing rows stay empty after
+migration; backfilling them would be inventing provenance.
+
+**Filtering and counting by writer.** `search(writers=[...])` keeps only
+memories whose `writer` exactly matches one of the names; an unnamed memory
+(empty writer) never matches a named one, and omitting `writers` searches
+everything as before. `b4a_recall` exposes the same parameter as `writers`;
+CLI `search` and `recall-context` take repeatable `--writer`. On the count
+side, `store.writer_counts()` returns live memories per writer, most prolific
+first, with `""` as its own key for unnamed rows; `b4a_stats` and CLI `stats`
+print a `writers:` breakdown (unnamed as `(unnamed)`), and CLI `search` prints
+`writer=...` on each evidence header when the matched memory has one.
+
+**Evidence.** 32 tests in `tests/test_writer.py`: store round-trip, default
+empty, spaces accepted, stripping, not folded into tags, persistence across
+reopen, both `remember` paths, `add_exchange`, graveyard/restore round-trip,
+old-database migration for both tables, CLI `--writer` on all three write
+commands, MCP explicit + env-default + override + recall/session reporting,
+writer filter (named only, unnamed excluded, expansion respects it), writer
+counts, CLI search/stats output, MCP recall filter and stats breakdown.
+Sabotage-verified: writing an empty writer in `add()` turned 7 of the tests
+red.
+
+No retrieval number moved: the column is metadata only, not indexed; a
+filtered search takes the same path as `tags`/`kinds` filtering and ranks the
+whole matching set before truncating.
+

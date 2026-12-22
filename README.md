@@ -156,7 +156,7 @@ Thirteen tools:
 
 | Tool | Purpose |
 |---|---|
-| `b4a_remember` | Store one turn; returns a session id |
+| `b4a_remember` | Store one turn; returns a session id. Pass `writer` (your own agent name) so a shared store can tell whose claim it is |
 | `b4a_supersede` | Replace an outdated memory with an existing correction; keeps history |
 | `b4a_unsupersede` | Undo that link; makes the old memory current again |
 | `b4a_recall` | Search; returns sessions with `corpus_missing` and per-session `missing_terms` |
@@ -175,6 +175,21 @@ Thirteen tools:
 uniform decay at the shipped defaults used to delete every row at 45 passes and
 none at 44 (D-055, D-056). Pass `apply: true` to delete; the default reports
 what would go.
+
+`b4a_remember` accepts a `writer`: the calling agent's own name, defaulted by
+way of its description so each agent passes the name it already signs with
+(such as `SpikeBot 007(OpenDesign-LOCAL)`). It is a plain column, not a tag --
+agent names contain a space, and tags forbid that. `b4a_recall` rows and
+`b4a_session` turns report it back, and `b4a_grave` shows it on archived rows.
+Servers started without a `writer` argument fall back to the
+`BRAIN4AGENT_WRITER` environment variable, which is empty by default.
+
+To find out who wrote what, pass `writers` to `b4a_recall` (or `--writer` to
+the CLI's `search` / `recall-context`, repeatable): only memories whose writer
+matches one of the names are returned, and unnamed memories never match a named
+one. `b4a_stats` and CLI `stats` print a `writers:` breakdown with counts per
+writer (unnamed rows as `(unnamed)`), and CLI `search` prints `writer=...` on
+each evidence header when the matched memory has one.
 
 To correct a fact, store its replacement with `b4a_remember`, then call
 `b4a_supersede` with `old_id` and `new_id`. Memory IDs are returned by

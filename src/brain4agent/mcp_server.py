@@ -50,7 +50,9 @@ TOOLS: list[dict[str, Any]] = [
             "memories (facts, decisions, errors, preferences). Distilling costs a "
             "model call per turn and measurably hurts retrieval -- store raw and let "
             "b4a_ask extract at read time. Pass session_id to append to an existing "
-            "conversation."
+            "conversation. Pass writer as your own agent name -- the default you "
+            "should use -- so a store shared by several agents can say whose claim "
+            "each memory is."
         ),
         "inputSchema": {
             "type": "object",
@@ -90,6 +92,16 @@ TOOLS: list[dict[str, Any]] = [
                     "description": (
                         "What kind of memory this is: raw, decision, error, preference. "
                         "Also written as a kind: tag so retrieval can filter on it."
+                    ),
+                },
+                "writer": {
+                    "type": "string",
+                    "description": (
+                        "Who is writing this memory: the calling agent's own name, "
+                        "e.g. 'SpikeBot 000(CodeWhale-LOCAL)'. Default it to your own "
+                        "name, the same one you sign with. Omit only if you have no "
+                        "name; the server then falls back to the BRAIN4AGENT_WRITER "
+                        "environment variable. Stored as a plain column, not a tag."
                     ),
                 },
                 "project": {
@@ -192,7 +204,11 @@ TOOLS: list[dict[str, Any]] = [
             "where it did. `term_frequencies` says how many sessions each query "
             "word appears in: a word present in hundreds of memories is not "
             "missing and not a typo, it is too common to separate anything, and "
-            "the query needs another word. Whether to abstain is the caller's call."
+            "the query needs another word. Whether to abstain is the caller's call. "
+            "Pass `writers` to keep only memories written by the named agents "
+            "(exact match on the writer column, e.g. "
+            "['SpikeBot 007(OpenDesign-LOCAL)']); each evidence row carries the "
+            "matched memory's `writer`."
         ),
         "inputSchema": {
             "type": "object",
@@ -206,6 +222,16 @@ TOOLS: list[dict[str, Any]] = [
                         "Only return memories carrying at least one of these tags. "
                         "Omit to search everything. Untagged memories are never "
                         "excluded by this filter."
+                    ),
+                },
+                "writers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Only return memories written by one of these agents, "
+                        "matched exactly against the writer column, e.g. "
+                        "['SpikeBot 007(OpenDesign-LOCAL)']. Omit to search "
+                        "everything, including memories with no writer."
                     ),
                 },
                 "as_of": {
@@ -261,8 +287,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "b4a_stats",
         "description": (
-            "Counts: turns stored, sessions, distinct index terms, and how many "
-            "deleted memories are archived."
+            "Counts: turns stored, sessions, distinct index terms, how many "
+            "deleted memories are archived, and a per-writer breakdown "
+            "(memories per writer, most prolific first; unnamed rows count as "
+            "(unnamed))."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -371,6 +399,11 @@ class Server:
     def __init__(self, db_path: Path | None = None) -> None:
         self.store = MemoryStore(db_path or default_db())
         self.project = os.environ.get("BRAIN4AGENT_PROJECT") or None
+        # Default writer for this server, when the caller omits it. One agent
+        # per server process is the common case (each client spawns its own
+        # stdio server), so naming the agent here is what makes `writer` fill
+        # itself in without the model repeating its name on every call.
+        self.writer = os.environ.get("BRAIN4AGENT_WRITER") or ""
         # Retrieval reinforcing weight is a change to the read path, so it is
         # opt-in here too. ``BRAIN4AGENT_REINFORCE=1`` turns it on for the whole
         # server; ``b4a_forget_decayed`` assumes it, because a store where only
@@ -440,6 +473,11 @@ class Server:
             text = (
                 f"turns {st['turns']}, sessions {st['sessions']}, terms {st['index_terms']}{tail}"
             )
+            counts = self.store.writer_counts()
+            if counts:
+                text = f"{text}\nwriters: " + ", ".join(
+                    f"{name or '(unnamed)'}={n}" for name, n in counts.items()
+                )
             hint = self.store.compaction_hint()
             if hint:
                 text = f"{text}\n{hint['suggestion']}"
@@ -502,6 +540,10 @@ class Server:
         tags = self._structured_tags(_arg_str_list(args, "tags"), kind, _arg_str(args, "project"))
         valid_from = _arg_str(args, "valid_from") or None
         known_from = _arg_str(args, "known_from") or None
+        # Writer: the caller's own name, else the server's configured default.
+        # Never folded into tags -- agent names contain a space and a space is
+        # exactly what tags forbid; it is its own column.
+        writer = _arg_str(args, "writer") or self.writer
         try:
             if distil:
                 # Tags must survive distillation. They are the caller's knowledge
@@ -515,6 +557,7 @@ class Server:
                     tags=tags,
                     valid_from=valid_from,
                     known_from=known_from,
+                    writer=writer,
                 )
             else:
                 ids = [
@@ -526,6 +569,7 @@ class Server:
                         kind=kind,
                         valid_from=valid_from,
                         known_from=known_from,
+                        writer=writer,
                     )
                 ]
         except ValueError as exc:  # empty, too long, tag with a space, bad date
@@ -533,7 +577,8 @@ class Server:
 
         if not ids:
             return _text(f"nothing durable in that turn -- not stored (session {sid})")
-        return _text(f"stored {len(ids)} memories ({', '.join(ids)}) in session {sid}")
+        by = f" by {writer}" if writer else ""
+        return _text(f"stored {len(ids)} memories ({', '.join(ids)}){by} in session {sid}")
 
     def _supersede(self, args: dict[str, Any]) -> dict[str, Any]:
         old_id = _arg_str(args, "old_id")
@@ -721,6 +766,7 @@ class Server:
             "known_from": memory.known_from,
             "known_to": memory.known_to,
             "kind": memory.kind,
+            "writer": memory.writer,
             "text": self.store.session_text(evidence.session_id),
         }
 
@@ -730,6 +776,7 @@ class Server:
             raise _ToolError("query must not be empty")
         top_k = max(1, min(_arg_int(args, "top_k", 3), 20))
         tags = _arg_str_list(args, "tags")
+        writers = _arg_str_list(args, "writers")
         as_of = _arg_str(args, "as_of") or None
         known_as_of = _arg_str(args, "known_as_of") or None
 
@@ -738,6 +785,7 @@ class Server:
                 query,
                 top_k=top_k,
                 tags=tags or None,
+                writers=writers or None,
                 as_of=as_of,
                 known_as_of=known_as_of,
             )
@@ -957,6 +1005,7 @@ def _turn(mem: Any) -> dict[str, Any]:
         "valid_to": mem.valid_to,
         "known_from": mem.known_from,
         "known_to": mem.known_to,
+        "writer": mem.writer,
     }
 
 

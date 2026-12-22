@@ -211,7 +211,8 @@ CREATE TABLE IF NOT EXISTS memories (
     valid_from  TEXT NOT NULL DEFAULT '',
     valid_to    TEXT,
     known_from  TEXT NOT NULL DEFAULT '',
-    known_to    TEXT
+    known_to    TEXT,
+    writer      TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_memories_session ON memories(session_id);
 CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at);
@@ -241,6 +242,7 @@ CREATE TABLE IF NOT EXISTS graveyard (
     valid_to    TEXT,
     known_from  TEXT NOT NULL DEFAULT '',
     known_to    TEXT,
+    writer      TEXT NOT NULL DEFAULT '',
     deleted_at  TEXT NOT NULL,
     reason      TEXT NOT NULL
 );
@@ -309,6 +311,11 @@ class Memory:
     # store still holds the belief. Half-open: [known_from, known_to).
     known_from: str = ""
     known_to: str | None = None
+    # Who wrote this memory: the calling agent's own name, not the user in the
+    # text. One store is shared by several agents (000, 007, ...), and a reader
+    # needs to tell whose claim it is. Empty when the caller gave none -- rows
+    # written before this column existed, and callers that never pass it.
+    writer: str = ""
 
 
 def _now() -> str:
@@ -454,6 +461,7 @@ class MemoryStore:
                 "ALTER TABLE memories ADD COLUMN known_from TEXT NOT NULL DEFAULT ''",
             ),
             ("known_to", "ALTER TABLE memories ADD COLUMN known_to TEXT"),
+            ("writer", "ALTER TABLE memories ADD COLUMN writer TEXT NOT NULL DEFAULT ''"),
         ):
             if column not in cols:
                 db.execute(ddl)
@@ -461,6 +469,14 @@ class MemoryStore:
         # written. Also covers rows this migration itself just created.
         db.execute("UPDATE memories SET valid_from = created_at WHERE valid_from = ''")
         db.execute("UPDATE memories SET known_from = created_at WHERE known_from = ''")
+        # The graveyard mirrors the memories rows it archives, so it carries the
+        # same column: `_archive` writes a fixed column list and `restore`
+        # inserts back by name, and an archive created before this column existed
+        # has to accept both. Rows archived earlier keep an empty writer rather
+        # than guessing one.
+        grave_cols = {row[1] for row in db.execute("PRAGMA table_info(graveyard)")}
+        if "writer" not in grave_cols:
+            db.execute("ALTER TABLE graveyard ADD COLUMN writer TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         self._db.close()
@@ -480,7 +496,7 @@ class MemoryStore:
             "SELECT id, session_id, role, content, created_at, tokens,"
             " kind, importance, entities, source_text, tags, superseded_by, refs,"
             " fingerprint, accesses, weight, valid_from, valid_to,"
-            " known_from, known_to"
+            " known_from, known_to, writer"
             " FROM memories ORDER BY rowid"
         ).fetchall()
         self._by_session = {}
@@ -511,6 +527,7 @@ class MemoryStore:
             valid_to,
             known_from,
             known_to,
+            writer,
         ) in rows:
             mem = Memory(
                 id=mid,
@@ -532,6 +549,7 @@ class MemoryStore:
                 valid_to=valid_to or None,
                 known_from=known_from or created,
                 known_to=known_to or None,
+                writer=writer or "",
             )
             self._by_session.setdefault(sid, []).append(mem)
             self._id_to_session[mid] = sid
@@ -660,6 +678,7 @@ class MemoryStore:
         index_text: str | None = None,
         valid_from: str | None = None,
         known_from: str | None = None,
+        writer: str = "",
     ) -> str:
         """Store one turn. Returns its id.
 
@@ -734,14 +753,18 @@ class MemoryStore:
         fp = simhash_of(text)
         fp_signed = fp - (1 << 64) if fp >= 1 << 63 else fp
         clamped_importance = max(0.0, min(1.0, importance))
+        # The calling agent's identity. Stripped but not space-checked: agent
+        # names contain a space (SpikeBot 007(OpenDesign-LOCAL)), which the tag
+        # form forbids but a plain text column does not.
+        writer_text = (writer or "").strip()
 
         sql = (
             "INSERT INTO memories"
             " (id, session_id, role, content, created_at, tokens,"
             " kind, importance, entities, source_text, tags, superseded_by, refs,"
             " fingerprint, accesses, weight, valid_from, valid_to,"
-            " known_from, known_to)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " known_from, known_to, writer)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         params = (
             mid,
@@ -764,6 +787,7 @@ class MemoryStore:
             None,
             learned,
             None,
+            writer_text,
         )
         if self._defer_commit:
             # Inside batch(): defer the fsync. A thousand individual commits is
@@ -793,6 +817,7 @@ class MemoryStore:
             valid_to=None,
             known_from=learned,
             known_to=None,
+            writer=writer_text,
         )
         self._by_session.setdefault(sid, []).append(mem)
         self._id_to_session[mid] = sid
@@ -851,6 +876,7 @@ class MemoryStore:
         extractor: Extractor | None = None,
         index_source: bool = False,
         tags: tuple[str, ...] | list[str] = (),
+        writer: str = "",
     ) -> list[str]:
         """Distil a question and its answer together.
 
@@ -868,16 +894,16 @@ class MemoryStore:
         if ext is None:
             sid = session_id or self.new_session()
             return [
-                self.add(question, session_id=sid, role="user"),
-                self.add(answer, session_id=sid, role="assistant"),
+                self.add(question, session_id=sid, role="user", writer=writer),
+                self.add(answer, session_id=sid, role="assistant", writer=writer),
             ]
 
         result = ext.extract(answer, question=question)
         if not result.ok:
             sid = session_id or self.new_session()
             return [
-                self.add(question, session_id=sid, role="user"),
-                self.add(answer, session_id=sid, role="assistant"),
+                self.add(question, session_id=sid, role="user", writer=writer),
+                self.add(answer, session_id=sid, role="assistant", writer=writer),
             ]
         if not result.memories:
             return []
@@ -896,6 +922,7 @@ class MemoryStore:
                     source_text=f"Q: {question}\nA: {answer}",
                     index_source=index_source,
                     tags=tags,
+                    writer=writer,
                 )
             )
         return out
@@ -910,6 +937,7 @@ class MemoryStore:
         tags: tuple[str, ...] | list[str] = (),
         valid_from: str | None = None,
         known_from: str | None = None,
+        writer: str = "",
     ) -> list[str]:
         """Store a turn by distilling it into durable memories.
 
@@ -938,6 +966,7 @@ class MemoryStore:
                     tags=tags,
                     valid_from=valid_from,
                     known_from=known_from,
+                    writer=writer,
                 )
             ]
 
@@ -951,6 +980,7 @@ class MemoryStore:
                     tags=tags,
                     valid_from=valid_from,
                     known_from=known_from,
+                    writer=writer,
                 )
             ]
         if not result.memories:
@@ -971,6 +1001,7 @@ class MemoryStore:
                     tags=tags,
                     valid_from=valid_from,
                     known_from=known_from,
+                    writer=writer,
                 )
             )
         return ids
@@ -1009,12 +1040,13 @@ class MemoryStore:
         assistant: str,
         session_id: str | None = None,
         timestamp: str | None = None,
+        writer: str = "",
     ) -> str:
         """Store a user/assistant pair as one session. Returns the session id."""
         sid = session_id or self.new_session()
         ts = timestamp or _now()
-        self.add(user, session_id=sid, role="user", timestamp=ts)
-        self.add(assistant, session_id=sid, role="assistant", timestamp=ts)
+        self.add(user, session_id=sid, role="user", timestamp=ts, writer=writer)
+        self.add(assistant, session_id=sid, role="assistant", timestamp=ts, writer=writer)
         return sid
 
     def reinforce(self, memory_id: str, *, delta: float = REINFORCE_DELTA) -> float | None:
@@ -1261,8 +1293,8 @@ class MemoryStore:
             " (id, session_id, role, content, created_at, tokens,"
             " kind, importance, entities, source_text, tags, superseded_by, refs,"
             " fingerprint, accesses, weight, valid_from, valid_to,"
-            " known_from, known_to, deleted_at, reason)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " known_from, known_to, writer, deleted_at, reason)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [(*row, now, reason) for row in rows],
         )
         self._enforce_graveyard_cap()
@@ -1304,7 +1336,7 @@ class MemoryStore:
             raise ValueError("limit must be at least 1")
         rows = self._db.execute(
             "SELECT id, session_id, role, content, deleted_at, reason,"
-            " weight, accesses FROM graveyard"
+            " weight, accesses, writer FROM graveyard"
             " ORDER BY deleted_at DESC, seq DESC LIMIT ?",
             (limit,),
         ).fetchall()
@@ -1318,6 +1350,7 @@ class MemoryStore:
                 "reason": r[5],
                 "weight": r[6],
                 "accesses": r[7],
+                "writer": r[8],
             }
             for r in rows
         ]
@@ -1504,6 +1537,21 @@ class MemoryStore:
             "graveyard": self.graveyard_size(),
         }
 
+    def writer_counts(self) -> dict[str, int]:
+        """Live memories per writer, most prolific first.
+
+        The writer column is metadata, not indexed, so this is a plain scan
+        over ``_by_id``. An empty writer is its own key: rows written before
+        the column existed, and callers that did not name themselves, are
+        indistinguishable and both count there rather than being invented into
+        a name.
+        """
+        self._ensure_fresh()
+        counts: dict[str, int] = {}
+        for mem in self._by_id.values():
+            counts[mem.writer] = counts.get(mem.writer, 0) + 1
+        return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
     def search(
         self,
         query: str,
@@ -1511,6 +1559,7 @@ class MemoryStore:
         top_k: int = 5,
         tags: Sequence[str] | None = None,
         kinds: Sequence[str] | None = None,
+        writers: Sequence[str] | None = None,
         include_superseded: bool = False,
         expand_refs: bool = False,
         weight_blend: float = 0.0,
@@ -1522,11 +1571,14 @@ class MemoryStore:
         Returns evidence, not a verdict. Whether a session actually answers the
         question is the caller's call -- see docs/decisions.md D-011.
 
-        The three filters exist because text similarity alone cannot tell a memory
+        The filters exist because text similarity alone cannot tell a memory
         that *should* be withheld from one that *should* be returned. ``tags`` keeps
         only memories carrying at least one of the given labels -- scope is caller
         knowledge, not something the words contain. ``kinds`` restricts to given
-        kinds. Superseded memories are excluded unless ``include_superseded``.
+        kinds. ``writers`` keeps only memories written by one of the named
+        agents (exact match on the ``writer`` column); memories with an empty
+        writer never match a named one. Superseded memories are excluded unless
+        ``include_superseded``.
 
         ``expand_refs`` appends the memories a hit points at. Off by default: it
         trades precision for completeness, and the caller is the only one who
@@ -1578,6 +1630,7 @@ class MemoryStore:
         filtering = (
             tags is not None
             or kinds is not None
+            or writers is not None
             or not include_superseded
             or expand_refs
             or at is not None
@@ -1612,7 +1665,9 @@ class MemoryStore:
                     target = mid if include_superseded else self._current(mid)
                 if target is None or target in seen:
                     continue
-                if not self._visible(target, tags, kinds, include_superseded, at, believed_at):
+                if not self._visible(
+                    target, tags, kinds, include_superseded, at, believed_at, writers
+                ):
                     continue
                 seen.add(target)
                 hits.append((target, score))
@@ -1657,7 +1712,9 @@ class MemoryStore:
             # for one of the top_k slots. Expanding before truncating would let a
             # high-scoring relation push out everything else and then keep its
             # refs anyway.
-            hits = self._with_refs(hits[:top_k], tags, kinds, include_superseded, at, believed_at)
+            hits = self._with_refs(
+                hits[:top_k], tags, kinds, include_superseded, at, believed_at, writers
+            )
             return self._annotate(
                 build_evidence(
                     query=query,
@@ -1865,6 +1922,7 @@ class MemoryStore:
         include_superseded: bool,
         as_of: datetime | None = None,
         known_as_of: datetime | None = None,
+        writers: Sequence[str] | None = None,
     ) -> list[tuple[str, float]]:
         """Append referenced memories after the hits that point at them.
 
@@ -1881,7 +1939,9 @@ class MemoryStore:
             for ref in mem.refs:
                 if ref in seen:
                     continue
-                if not self._visible(ref, tags, kinds, include_superseded, as_of, known_as_of):
+                if not self._visible(
+                    ref, tags, kinds, include_superseded, as_of, known_as_of, writers
+                ):
                     continue
                 seen.add(ref)
                 out.append((ref, score))
@@ -1949,6 +2009,7 @@ class MemoryStore:
         include_superseded: bool,
         as_of: datetime | None = None,
         known_as_of: datetime | None = None,
+        writers: Sequence[str] | None = None,
     ) -> bool:
         mem = self._by_id.get(memory_id)
         if mem is None:
@@ -1969,6 +2030,10 @@ class MemoryStore:
         elif not include_superseded and mem.superseded_by:
             return False
         if kinds is not None and mem.kind not in kinds:
+            return False
+        # Writer filtering is exact, unlike tags: an unnamed memory (empty
+        # writer) never matches a named writer, and a name matches only itself.
+        if writers is not None and mem.writer not in writers:
             return False
         # An untagged memory has no scope, so no scope can exclude it. Only a
         # memory that *claims* a scope can be filtered out by one -- otherwise the

@@ -149,7 +149,7 @@ $ brain4agent duplicates
 
 | ツール | 用途 |
 |---|---|
-| `b4a_remember` | 1 ターン保存し、セッション ID を返す |
+| `b4a_remember` | 1 ターン保存し、セッション ID を返す。`writer`（自分のエージェント名）を渡すと、共有ストアでも誰の記憶か分かる |
 | `b4a_supersede` | 古い記憶を既存の修正で置き換える。履歴は残る |
 | `b4a_unsupersede` | そのリンクを取り消し、古い記憶を再び現行にする |
 | `b4a_recall` | 検索。`corpus_missing` とセッションごとの `missing_terms` を返す |
@@ -167,6 +167,10 @@ $ brain4agent duplicates
 検索が返した記憶を飛ばす。どちらも、既定値での均一な減衰が「45 回で全消し、
 44 回で 0 件」だった実測（D-055、D-056）へのガードである。実際に消すには
 `apply: true` が要る。既定は件数を報告するだけ。
+
+`b4a_remember` は `writer` を受け取る。呼び出し元エージェント自身の名前で、あなたが署名に使っている名前をデフォルトとして渡す（例: `SpikeBot 007(OpenDesign-LOCAL)`）。これはタグではなく通常の列である —— エージェント名には空白があり、タグは空白を許可しない。`b4a_recall` の行と `b4a_session` のターンがそれを返し、`b4a_grave` もアーカイブ行に表示する。省略するとサーバーは `BRAIN4AGENT_WRITER` 環境変数にフォールバックする（既定は空）。
+
+誰が何を書いたかを引くには、`b4a_recall` に `writers` を渡す（CLI の `search` / `recall-context` には繰り返し可能な `--writer`）。writer が指定名に完全一致する記憶だけが返り、無名の記憶は名前付きには決して一致しない。`b4a_stats` と CLI `stats` は `writers:` の内訳（無名行は `(unnamed)`）を表示し、CLI `search` は該当する記憶のヘッダに `writer=...` を付ける。
 
 事実を修正するには、まず `b4a_remember` で置き換える内容を保存し、
 `old_id` と `new_id` を添えて `b4a_supersede` を呼ぶ。記憶 ID は

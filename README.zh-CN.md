@@ -147,7 +147,7 @@ $ brain4agent duplicates
 
 | 工具 | 用途 |
 |---|---|
-| `b4a_remember` | 存一轮；返回 session id |
+| `b4a_remember` | 存一轮；返回 session id。传 `writer`（你自己的 agent 名）让共享库能分辨每条记忆是谁写的 |
 | `b4a_supersede` | 用一条已有的修正替换一条过时的记忆；保留历史 |
 | `b4a_unsupersede` | 撤销该替代；让旧记忆重新成为当前值 |
 | `b4a_recall` | 搜索；返回会话，带 `corpus_missing` 和每条会话的 `missing_terms` |
@@ -164,6 +164,10 @@ $ brain4agent duplicates
 `b4a_forget_decayed` 拒绝一次删掉超过半个库，`decay` 会跳过被检索返回过的记忆 ——
 这两道守卫都是因为均匀衰减在默认参数下「45 次删光、44 次一条不删」（D-055、D-056）。
 带 `apply: true` 才真删，默认只报数。
+
+`b4a_remember` 接受 `writer`：调用方 agent 自己的名字，在工具描述里默认提示填你自己用于署名的那个名字（如 `SpikeBot 007(OpenDesign-LOCAL)`），由各自 agent 传入。它是普通列，不是 tag —— agent 名字带空格，而 tag 不允许空格。`b4a_recall` 的结果行与 `b4a_session` 的轮次会回报它，`b4a_grave` 也在归档行上显示。调用方不传时，服务器回退到 `BRAIN4AGENT_WRITER` 环境变量（默认为空）。
+
+要查谁写了什么：`b4a_recall` 传 `writers`（CLI 的 `search` / `recall-context` 传可重复的 `--writer`），只返回 writer 与给定名字精确匹配的记忆，无名记忆不会匹配任何具名者。`b4a_stats` 与 CLI `stats` 会打一行 `writers:` 统计（无名行算作 `(unnamed)`），CLI `search` 命中处的页眉会带 `writer=...`。
 
 要更正一条事实，先用 `b4a_remember` 存下替代内容，再带 `old_id` 和
 `new_id` 调用 `b4a_supersede`。记忆 ID 由 `b4a_remember` 返回，在检索证据里

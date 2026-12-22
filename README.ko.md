@@ -150,7 +150,7 @@ $ brain4agent duplicates
 
 | 도구 | 용도 |
 |---|---|
-| `b4a_remember` | 턴 하나 저장, 세션 id 반환 |
+| `b4a_remember` | 턴 하나 저장, 세션 id 반환. `writer`(자신의 에이전트 이름)를 넘기면 공유 저장소에서도 누가 쓴 기억인지 구분된다 |
 | `b4a_supersede` | 오래된 기억을 이미 저장된 정정으로 교체한다. 기록은 남는다 |
 | `b4a_unsupersede` | 그 링크를 취소하고 오래된 기억을 다시 현재로 만든다 |
 | `b4a_recall` | 검색. `corpus_missing`과 세션별 `missing_terms` 반환 |
@@ -168,6 +168,10 @@ $ brain4agent duplicates
 검색이 반환한 기억을 건넌다. 둘 다 기본값에서 균일 감쇠가 "45회면 전부 삭제,
 44회면 0건"이던 실측(D-055, D-056)에 대한 보호책이다. 실제로 지우려면
 `apply: true`가 필요하고, 기본값은 개수만 보고한다.
+
+`b4a_remember`는 `writer`를 받는다. 호출한 에이전트 자신의 이름이며, 서명에 쓰는 이름을 기본값으로 넣는다(예: `SpikeBot 007(OpenDesign-LOCAL)`). 태그가 아니라 일반 컬럼이다 —— 에이전트 이름에는 공백이 있고 태그는 공백을 허용하지 않는다. `b4a_recall`의 행과 `b4a_session`의 턴이 되돌려 주며, `b4a_grave`도 보관된 행에 표시한다. 생략하면 서버는 `BRAIN4AGENT_WRITER` 환경 변수로 폴백한다(기본값은 빈 문자열).
+
+누가 무엇을 썼는지 찾으려면 `b4a_recall`에 `writers`를 넘긴다(CLI의 `search` / `recall-context`에는 반복 가능한 `--writer`). writer가 주어진 이름과 정확히 일치하는 기억만 돌아오며, 이름 없는 기억은 이름 있는 필터에 결코 일치하지 않는다. `b4a_stats`와 CLI `stats`는 `writers:` 내역(이름 없는 행은 `(unnamed)`)을 출력하고, CLI `search`는 해당 기억 헤더에 `writer=...`를 붙인다.
 
 사실을 정정하려면 먼저 `b4a_remember`로 대체할 내용을 저장하고,
 `old_id`와 `new_id`를 붙여 `b4a_supersede`를 호출한다. 기억 ID는

@@ -87,17 +87,22 @@ written to one file is invisible from another.
 Ten tools:
 
 - **`b4a_remember`** — store one turn; returns a session id. Pass `session_id`
-  to append to an existing conversation. Store raw text by default:
+  to append to an existing conversation. Pass `writer` with your own agent name —
+  default it to the name you sign with — so a store shared by several agents can
+  tell whose claim each memory is. Omit it and the server falls back to the
+  `BRAIN4AGENT_WRITER` environment variable. Store raw text by default:
   `distil=true` costs a model call and measured *worse* for retrieval. `valid_from`
   says when the fact became true, `known_from` when you learned it; omit both to
   open the window now.
 - **`b4a_recall`** — search; returns ranked sessions with `coverage`,
   `corpus_missing`, per-session `missing_terms`, `term_frequencies`,
-  `related_terms`, plus the matched turn's `tags`, `kind`, `created_at` and the
+  `related_terms`, plus the matched turn's `tags`, `kind`, `writer`, `created_at` and the
   four timestamps (`valid_from`, `valid_to`, `known_from`, `known_to`).
   `top_k` defaults to 3, maximum 20. Pass `as_of` to ask how the world stood at
   an instant, `known_as_of` to ask what the store believed then, or both to
-  require true *and* already known.
+  require true *and* already known. Pass `writers` (a list of exact agent
+  names, e.g. `["SpikeBot 007(OpenDesign-LOCAL)"]`) to keep only memories
+  written by those agents; unnamed memories never match a named writer.
 - **`b4a_ask`** — retrieve and answer in one step. Needs
   `BRAIN4AGENT_LLM_KEY`; without it the tool says no model is configured rather
   than guessing. Use `b4a_recall` when you want the evidence.
@@ -115,8 +120,9 @@ Ten tools:
 - **`b4a_unsupersede`** — undo that link, given `old_id`. Use when the correction
   was wrong or premature. Restores what recall returns; it does not retract the
   vocabulary the replacement inherited, which is a one-way merge.
-- **`b4a_stats`** — turn/session/term counts. Cheap way to check the file is the
-  one you think it is.
+- **`b4a_stats`** — turn/session/term counts, plus a `writers:` breakdown
+  (live memories per writer, most prolific first; unnamed rows count as
+  `(unnamed)`). Cheap way to check the file is the one you think it is.
 - **`b4a_reinforce`** — raise one memory's weight by one step (0.03), given
   `memory_id`; the tool takes no other parameter. Library callers can pass a
   different `delta`. With `BRAIN4AGENT_REINFORCE=1` in the server's
