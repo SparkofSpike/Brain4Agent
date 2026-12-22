@@ -1,0 +1,49 @@
+# CodeWhale hook configuration for Brain4Agent.
+#
+# Copy the `[[hooks.hooks]]` entry below into ~/.codewhale/config.toml
+# (or into a project's hooks.toml). CodeWhale runs it before the prompt reaches
+# the model, so memory that keyword-matches the prompt is prepended to what the
+# user typed.
+#
+# Why this is a hook and not a tool call: MCP is pull-only. A server cannot
+# volunteer a memory, so an agent only sees one when it decides to call
+# b4a_recall -- which covers "the user asked about something from before" and
+# misses "this task is about to touch something we have context on".
+#
+# Contract (docs/HOOKS.md, `message_submit`): the submission arrives as JSON on
+# stdin; printing {"text": "..."} and exiting 0 replaces it. Anything else --
+# empty stdout, no `text` key, {"text": ""}, a non-zero exit -- leaves the
+# prompt exactly as typed. Every failure path in `recall-hook` therefore stays
+# silent rather than risk mangling a submission.
+
+[hooks]
+enabled = true
+# Leave default_timeout_secs unset: when set it *replaces* each hook's own
+# timeout_secs instead of filling in a default.
+
+[[hooks.hooks]]
+name = "b4a-recall"
+event = "message_submit"
+# CodeWhale runs `command` with `cmd /C` on Windows and `sh -c` elsewhere, so
+# this must be one line. `-X utf8` pins the interpreter's text encoding; the
+# hook reads and writes UTF-8 bytes directly, so no console code page is
+# involved.
+#
+# Set BRAIN4AGENT_DB in the environment CodeWhale was started from, or pass
+# --db explicitly. Without it the CLI falls back to ./brain.db, which means a
+# database per working directory -- rarely what you want.
+command = "python -X utf8 -m brain4agent recall-hook --top-k 3 --max-chars 1500"
+timeout_secs = 20
+# A memory lookup that fails must never cost the user their prompt.
+continue_on_error = true
+
+# Restrict the injection to what one agent wrote -- useful when several agents
+# share one database. Repeat --writer for several; matching is exact.
+#
+# command = "python -X utf8 -m brain4agent recall-hook --writer \"SpikeBot 000(CodeWhale-LOCAL)\""
+
+# Narrow by tag instead, e.g. only memories already marked as project context.
+# command = "python -X utf8 -m brain4agent recall-hook --tag project:Brain4Agent"
+
+# Background hooks receive the same payload but their stdout is discarded, so
+# they can never transform the submission. Do not set background = true here.

@@ -202,9 +202,11 @@ def _recall_block(
 ) -> str:
     """The injectable memory block for a prompt, or the empty string.
 
-    Used by ``recall-context``. Returns ``""`` whenever there is nothing worth
-    saying, which is the common case -- a block emitted every turn teaches the
-    model to skip it.
+    Shared by the plain-text hook (``recall-context``) and the CodeWhale hook
+    (``recall-hook``): both have to answer the same question with the same
+    excerpts, so the shaping lives here rather than in two call sites that can
+    drift. Returns ``""`` whenever there is nothing worth saying, which is the
+    common case -- a block emitted every turn teaches the model to skip it.
     """
     result = store.search(prompt, top_k=top_k, tags=tags, writers=writers)
     if result.empty:
@@ -230,6 +232,71 @@ def _recall_block(
     if not blocks:
         return ""
     return RECALL_HEADER + "".join(blocks)
+
+
+# CodeWhale's `message_submit` hook accepts a replacement of at most 32 000
+# characters; a longer one is logged and silently ignored. Stay well under it so
+# a long user prompt plus the injected block is never thrown away.
+HOOK_MAX_REPLACEMENT = 30_000
+
+
+def cmd_recall_hook(args: argparse.Namespace) -> int:
+    """Handle a CodeWhale ``message_submit`` payload: JSON in, JSON out.
+
+    CodeWhale runs the hook with the submission as a JSON document on stdin and
+    reads an optional ``{"text": "..."}`` from stdout to replace the submitted
+    text. Any other shape -- empty stdout, no ``text`` key, ``{"text": ""}`` --
+    leaves the prompt untouched, so every failure path here returns 0 silently
+    rather than risking a blocked or mangled submission.
+
+    This is also the one integration path where the PowerShell CJK trap does not
+    apply: CodeWhale spawns the command with ``cmd /C`` and speaks JSON over a
+    pipe, so nothing re-encodes the prompt through a console code page.
+    """
+    raw = sys.stdin.buffer.read()
+    if not raw.strip():
+        return 0
+    try:
+        payload = json.loads(raw.decode("utf-8-sig", errors="replace"))
+    except ValueError:
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+
+    text = payload.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return 0
+    # A missing database is the normal state on a fresh machine, not an error.
+    if not Path(args.db).is_file():
+        return 0
+
+    store = _open(args)
+    try:
+        block = _recall_block(
+            store,
+            text,
+            top_k=args.top_k,
+            max_chars=args.max_chars,
+            tags=tuple(args.tags) or None,
+            writers=tuple(args.writer) or None,
+        )
+    finally:
+        store.close()
+
+    if not block:
+        return 0
+
+    combined = block + "\n\n" + text
+    if len(combined) > HOOK_MAX_REPLACEMENT:
+        # Dropping the injection beats having CodeWhale discard the whole
+        # replacement: the user's prompt still goes through, just without
+        # memory. Truncating the prompt itself would be worse.
+        return 0
+
+    # Written as raw UTF-8 bytes so the console code page never touches it.
+    sys.stdout.buffer.write(json.dumps({"text": combined}, ensure_ascii=False).encode("utf-8"))
+    sys.stdout.buffer.flush()
+    return 0
 
 
 def cmd_search(args: argparse.Namespace) -> int:
@@ -777,6 +844,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="only memories written by this agent; repeatable; exact match",
     )
     rc.set_defaults(func=cmd_recall_context)
+
+    rh = sub.add_parser(
+        "recall-hook",
+        help="CodeWhale message_submit hook: JSON prompt on stdin, JSON replacement out",
+    )
+    rh.add_argument("--top-k", "-k", type=int, default=3)
+    rh.add_argument("--max-chars", type=int, default=1500)
+    rh.add_argument("--tag", action="append", dest="tags", default=[])
+    rh.add_argument(
+        "--writer",
+        action="append",
+        dest="writer",
+        default=[],
+        metavar="NAME",
+        help="only memories written by this agent; repeatable; exact match",
+    )
+    rh.set_defaults(func=cmd_recall_hook)
 
     q = sub.add_parser("ask", help="retrieve and answer in one step")
     q.add_argument("query")

@@ -4730,3 +4730,65 @@ No retrieval number moved: the column is metadata only, not indexed; a
 filtered search takes the same path as `tags`/`kinds` filtering and ranks the
 whole matching set before truncating.
 
+## D-066 CodeWhale can inject memory, and it is a hook rather than a tool
+
+**Context.** Every integration shipped so far is pull-only. The MCP server waits
+to be called; the skill waits to be read. That covers "the user asked about
+something from before" and misses the case the store was built for: the task is
+about to touch something we already have context on, and no one thought to ask.
+A memory system that only answers questions is a search engine, not memory.
+
+CodeWhale has the missing half: 16 lifecycle events, and `message_submit` is one
+of three *guiding* events -- a hook may replace the submitted text before the
+model sees it (`docs/HOOKS.md`). The contract is JSON in, optional JSON out:
+print `{"text": "..."}` and exit 0 to replace; print nothing, or omit `text`, and
+the prompt passes through untouched; exit 2 to block the submission outright.
+
+**Decision.** A second entry point, `recall-hook`, reusing the retrieval and
+shaping that `recall-context` already had. Both call one private
+`_recall_block()`, so the excerpts are byte-identical and only the wire format
+differs -- plain text for a shell pipe, JSON for CodeWhale. Two copies of that
+logic would have drifted within a release.
+
+**Silence is the safe answer, so every failure path returns it.** A hook that
+crashes into a half-written JSON document is worse than no hook: CodeWhale would
+discard the replacement, but a stack trace on stdout is not a valid payload and
+the submission is at the mercy of how the client parses it. Empty stdin, invalid
+JSON, a JSON array instead of an object, a missing or non-string `text`, a
+missing database file -- all exit 0 with no stdout. The user's prompt is then
+exactly what they typed. `tests/test_recall_hook_codewhale.py` asserts each one,
+because "it worked on my machine" is not a property of an error path.
+
+**Size bound: drop the injection, never the prompt.** CodeWhale rejects a
+replacement longer than 32 000 characters -- logged and ignored. Truncating the
+combined text to fit would eat the user's own words, so the hook measures first
+and yields instead: no memory this turn, prompt intact. `recall-context` has the
+opposite pressure (its output is the whole channel) and keeps truncating.
+
+**Why a hook fixes the Windows encoding bug for free.** `hooks/README.md`
+documents a defect this project could not fix from the inside: PowerShell 5.1
+turns each CJK character into `?` while filling a pipe, before any script code
+runs, so `部署目录在哪` arrives as six `3f` bytes. That path needed the caller to
+set `$OutputEncoding` and was silently useless when it forgot. CodeWhale spawns
+hooks with `cmd /C` and speaks JSON over the pipe, so the prompt never crosses a
+console code page. The tests feed UTF-8 bytes directly and assert both that the
+Chinese survives and that no U+FFFD appears. The PowerShell wrapper stays for
+clients that hand a prompt to a shell; it is no longer the recommended path on
+Windows.
+
+**Evidence.** 17 tests in `tests/test_recall_hook_codewhale.py`: preamble plus
+verbatim-prompt preservation, CJK round-trip, silence on nothing-relevant /
+empty stdin / whitespace / non-JSON / non-object JSON / missing key / non-string
+`text` / missing database, the 32 000-character bound in both directions,
+`--writer` / `--tag` / `-k` filters, and that the shipped
+`integrations/codewhale/hooks.toml` still names a real event and command.
+Full suite 720 passed (was 703). Retrieval unchanged, as expected -- no code
+on the ranking path was touched: hit@1 0.9500, hit@5 1.0000, MRR 0.9613.
+
+**Rejected.** (a) Letting the hook exit 2 to block submissions: a memory lookup
+has no business stopping a user's message. (b) Injecting on every turn with a
+"nothing relevant" line: that trains the model to skip the block, and it costs
+tokens forever. (c) Writing the replacement through `print()`: the console code
+page would mangle it on Windows; the hook writes raw UTF-8 bytes to
+`sys.stdout.buffer`.
+

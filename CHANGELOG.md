@@ -8,6 +8,18 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- CodeWhale `message_submit` hook: `recall-hook` reads the submission as JSON
+  on stdin and prints `{"text": "<memory block>\n\n<original prompt>"}` when
+  something matches, so memory that the agent never thought to ask for arrives
+  before the model sees the prompt. It shares one retrieval path with
+  `recall-context` -- same excerpts, different wire format -- and stays silent
+  on every failure (invalid JSON, missing database, nothing relevant), which
+  leaves the prompt exactly as typed. Oversized replacements are dropped rather
+  than truncated, so a long prompt never loses the user's words. Runs under
+  `cmd /C`, so the PowerShell CJK corruption documented in
+  `integrations/hooks/README.md` cannot occur (D-066). Config sample in
+  `integrations/codewhale/hooks.toml`.
+
 - Memories now record who wrote them: a `writer` column holding the calling
   agent's own name (`SpikeBot 000(CodeWhale-LOCAL)`, `SpikeBot
   007(OpenDesign-LOCAL)`, ...). `b4a_remember` accepts `writer` and its schema

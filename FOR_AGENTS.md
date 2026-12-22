@@ -297,6 +297,11 @@ brain4agent --db brain.db search "query" --as-of 2026-03-01 --known-as-of 2026-0
 # inject relevant memory into a prompt: reads stdin, prints nothing when empty
 brain4agent --db brain.db recall-context -k 3 < prompt.txt
 
+# the same retrieval for a CodeWhale message_submit hook: JSON in, JSON out.
+# The payload has other keys; only `text` is read. Nothing on stdout means
+# no match, and the prompt goes through unchanged.
+brain4agent --db brain.db recall-hook -k 3 < payload.json
+
 # inspect and maintain
 brain4agent --db brain.db stats
 brain4agent --db brain.db sessions
@@ -313,7 +318,11 @@ brain4agent --db brain.db prune-by-weight --floor 0.05
 brain4agent --db brain.db import conversations.jsonl
 ```
 
-`recall-context` printing nothing is normal, not a failure.
+`recall-context` and `recall-hook` printing nothing is normal, not a failure: it means
+no stored memory matched, and the caller should carry on with the prompt untouched.
+`recall-hook` is the CodeWhale path -- it reads the submission as JSON and prints
+`{"text": ...}` only when it has something to add, so a malformed payload costs the
+caller nothing.
 
 Library path, same store:
 
