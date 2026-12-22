@@ -4792,3 +4792,101 @@ tokens forever. (c) Writing the replacement through `print()`: the console code
 page would mangle it on Windows; the hook writes raw UTF-8 bytes to
 `sys.stdout.buffer`.
 
+## D-067 The CodeWhale integration ships as a plugin bundle
+
+**Context.** The hook and the skill were both correct and both described as
+"copy this into your config". That is two manual edits, one of which needs the
+right TOML block pasted at the right indentation into a file the user may have
+open, and the other a `cp -r` into a directory that differs per client. Every
+manual step is a place where the shipped thing and the documented thing drift
+apart, and the failure is silent: a hook that never fires looks like a hook with
+nothing to say.
+
+CodeWhale has a distribution format for exactly this -- a plugin bundle under
+`~/.codewhale/plugins/<name>/` contributing skills, commands, hooks and MCP
+servers as one reviewed unit. So `integrations/codewhale/brain4agent/` carries a
+`plugin.json`, the hook, and a copy of the skill.
+
+**Decision: package the hook and the skill, not the MCP server.** The bundle is
+not a fourth integration; it is the existing two delivered together.
+
+Three constraints came out of reading the host, not from preference:
+
+*Hook subprocess environment.* `crates/engine/src/hooks/executor.rs` contains no
+`PLUGIN_ROOT`, no `PLUGIN_DATA` and no `env_clear` -- the child gets
+`.current_dir(&working_dir)` and `.envs(&env)` on top of the inherited
+environment. So `BRAIN4AGENT_DB` reaches the hook, but nothing in the bundle can
+know where the bundle is. The hook therefore cannot ship a database path at all.
+
+*No `working_dir` in a plugin hook.* Plugin hooks run in the active workspace,
+which is a different directory in every session. Combined with the above: an
+absolute path in an argument is rejected by plugin validation
+(`docs/zh_hans/PLUGIN_BUNDLES.md`), and a relative one would resolve against
+whatever workspace the session is in, giving one database per workspace -- which
+is worse than no memory, because each one looks empty. `BRAIN4AGENT_DB` from the
+host environment is the only correct source, and `integrations/README.md` says so
+in the one place a user reads setup steps.
+
+*No `mcp.json` in this bundle.* A plugin-contributed stdio server inherits only
+CodeWhale's scrubbed base environment plus explicitly reviewed `${SOURCE_ENV}`
+mappings, while a user-written MCP config keeps a wider one. A memory server
+needs its database path, that path cannot be an argument, and relying on the
+scrubbed environment to carry a variable with no review mapping is exactly the
+kind of thing that works until it doesn't. So the MCP server stays hand-configured.
+
+There is a second, more important reason: shipping a server in the bundle would
+mean two memory servers in one client -- the plugin's and the one the user
+already configured. That is D-031, measured: the agent queried nmem, reported
+"not in memory", and the memory was in b4a. The hook can only inject and never
+records, so the bundle and the hand-configured server complement each other
+instead of competing. One store, one server, one writer.
+
+**The skill is duplicated on purpose.** `plugin.json` can only point at paths
+inside the bundle, so the skill has to exist there as well as in
+`integrations/skills/brain4agent/`. Two copies drift. `TestSkillCopies` asserts
+the two files are byte-identical, so a fix applied to one and not the other is a
+red test rather than a stale copy shipped to half the users.
+
+**Evidence.** `tests/test_plugin_bundle.py`, 19 tests, all passing alongside the
+17 in `tests/test_recall_hook_codewhale.py` (36 passed in 19.16s). Cover: the
+manifest's root keys are exactly the closed 10-key set `validate_plugin_json`
+accepts, `author` is an object with a required `name` (the string form is
+rejected by the host), `keywords` is a string array, the name satisfies
+`is_standard_plugin_name` and equals its own directory, the version matches
+`pyproject.toml`, every declared component path exists, `display_name` is not
+mistaken for a path spec, and every path spec is a table rather than a bare
+string.
+
+The hook component is checked harder, because its failure mode is silence: the
+hook is enabled, sets no `default_timeout_secs` (when present it *replaces* each
+hook's own `timeout_secs` instead of supplying a default), never sets
+`working_dir`, never backgrounds (a background hook's stdout is discarded, so it
+could never transform the submission), carries `continue_on_error = true`, and
+is a single line because the host runs it through `cmd /C` / `sh -c`. Its
+command is asserted equal to the standalone `integrations/codewhale/hooks.toml`
+one, so the two delivery paths cannot drift.
+
+`tools/check_plugin_mutations.py` proves the tests touch what they claim. It
+breaks the bundle three ways and requires each break to fail the suite: an
+unknown root key (closed schema), an added hook declaring `working_dir`, and a
+diverged skill copy. It restores the files in a `finally` block and re-runs to
+confirm green. The second mutation first came back **not caught** -- the
+assertions read `hooks[0]` only, while its extra `working_dir` landed on
+`hooks[1]`. That is the exact failure AGENTS.md warns about: a green test whose
+assertion does not exist. The assertions now iterate every hook, and all three
+mutations are caught.
+
+**Not verified from here.** `/plugin validate`, `/plugin enable` and
+`/plugin trust` only run inside a CodeWhale session, so the bundle has been
+checked against the host's validation rules as read from its source, not by
+installing it. That check is the user's to run; the install steps in
+`integrations/README.md` are written to be followed in order, including the fact
+that a fresh bundle arrives disabled *and* untrusted, which look like one step
+and are two.
+
+**Rejected.** (a) A `plugin.toml` legacy manifest instead of `plugin.json`: the
+host reads `plugin.json` first and it is the format with a published schema.
+(b) Putting `--writer` into the shipped command: which agent is writing is the
+user's configuration, not a library default, and a hardcoded identity would
+attribute every memory to one agent across a shared database. The commented
+alternative stays in the hooks file.

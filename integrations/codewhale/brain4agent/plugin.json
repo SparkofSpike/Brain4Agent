@@ -1,0 +1,31 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/plugin.json",
+  "name": "brain4agent",
+  "version": "0.4.0",
+  "description": "Long-term memory for agents. Injects matching memories before the prompt reaches the model, and teaches the agent to write back.",
+  "author": {
+    "name": "Brain4Agent contributors"
+  },
+  "homepage": "https://github.com/SparkofSpike/Brain4Agent",
+  "repository": "https://github.com/SparkofSpike/Brain4Agent",
+  "license": "Apache-2.0",
+  "keywords": [
+    "agent-memory",
+    "mcp",
+    "bm25",
+    "cjk",
+    "sqlite",
+    "retrieval"
+  ],
+  "extensions": {
+    "net.codewhale": {
+      "display_name": "Brain4Agent",
+      "hooks": {
+        "path": "hooks"
+      },
+      "skills": {
+        "path": "skills"
+      }
+    }
+  }
+}

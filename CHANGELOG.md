@@ -8,6 +8,20 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- CodeWhale plugin bundle (`integrations/codewhale/brain4agent/`): the recall
+  hook and the memory skill delivered as one installable unit --
+  `/plugin install ./integrations/codewhale/brain4agent`, then `/plugin validate`,
+  `/plugin enable`, `/plugin trust <content-sha>.<capability-sha>`, and `/plugin enable`
+  again, because a fresh bundle arrives disabled *and* untrusted. `BRAIN4AGENT_DB`
+  must be set in the environment CodeWhale starts from: a plugin hook runs in the
+  active workspace and may not set `working_dir`, and absolute paths in arguments
+  are rejected by plugin validation, so the database path cannot live in the
+  bundle. No `mcp.json`: a plugin-contributed stdio server inherits only the
+  scrubbed base environment, and a second memory server alongside the
+  hand-configured one is the D-031 misjudgement. `tests/test_plugin_bundle.py`
+  locks the closed manifest schema, the hook restrictions, and that the bundled
+  skill is byte-identical to `integrations/skills/brain4agent/SKILL.md` (D-067).
+
 - CodeWhale `message_submit` hook: `recall-hook` reads the submission as JSON
   on stdin and prints `{"text": "<memory block>\n\n<original prompt>"}` when
   something matches, so memory that the agent never thought to ask for arrives
