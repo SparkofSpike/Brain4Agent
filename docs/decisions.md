@@ -5136,3 +5136,46 @@ that restores the per-project split that caused the bug, and a hook still cannot
 choose which project it is in. (c) Auto-migrating on first run: convenient, and
 exactly the kind of guess that silently adopts a stranger's database if the
 working directory happens to contain one.
+
+## D-071 Marketplace submission waits on the update question (open work)
+
+**Decision: not submitted yet.** The plugin works and the install path is
+public, but a catalog entry would be a promise this project cannot currently
+keep, and the reason is in the host's own code rather than in taste.
+
+`crates/plugins/src/install/mod.rs:1024` reads `marker.spec` from the installed
+bundle's `.installed-from` file and re-fetches *that* spec. `docs/PLUGIN_MARKETPLACE.md`
+says the same: *"`/plugin update` re-reads the installed bundle's recorded source,
+including its pin. It does not select a new source from a refreshed catalog."*
+
+So a catalog entry pointing at one immutable archive is install-once. Measured:
+install is version-pinned, `.installed-from` records that pin, and a later
+`plugins update` returns `"action": "already_current"` having re-parsed the same
+spec. A user reaches a new release only by uninstalling and reinstalling from a
+refreshed catalog, because the name is already taken and the bytes changed so
+trust must be re-reviewed.
+
+Of the 31 entries in upstream `marketplace.json`, 13 use `path:` (code vendored
+into that repository, so a refresh ships new bytes) and 18 use a remote URL, all
+18 with `sha256`. The shape that keeps a reviewed entry honest is also the shape
+that cannot carry an update. An externally maintained plugin therefore has to
+pick between stranding users on a pinned version and naming a moving source that
+lets reviewed bytes diverge from executed ones.
+
+**Raised upstream rather than worked around:**
+<https://github.com/codewhale-hq/codewhale-plugin-marketplace/issues/18> asks
+whether the freeze is intended, and proposes that `update` may adopt a catalog pin
+that names a *higher* version while still staging the new bytes for review. Until
+that is answered, submitting a pinned entry would hand users a plugin that looks
+maintained and silently is not.
+
+**Revisit when** one of these holds: the issue is answered and says the freeze is
+intended (then submit a pinned entry and document the reinstall step), an upstream
+change lets `update` follow a catalog, or the plugin grows a release archive whose
+URL carries the version in its path (`releases/download/vX/...`) so that a catalog
+refresh and an upstream release are the same event.
+
+**Meanwhile the public install path is `github:SparkofSpike/Brain4Agent`**, which
+tracks `main` and does update in place. That is the path the docs lead with, and
+it is why this decision costs users nothing today.
+
