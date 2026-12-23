@@ -5051,3 +5051,80 @@ by design. The database path is still not in the shipped bundle; a one-liner
 installs the hook, and the path comes from `BRAIN4AGENT_DB` or from
 `tools/install-codewhale-plugin.ps1` for anyone who does have a checkout.
 
+## D-070 The default database is per-user, not per-working-directory
+
+**Context.** `default_db()` returned `./brain.db`, and its docstring defended
+that: "a memory database that quietly writes to the home directory is hard to
+find and easy to lose". The reasoning is sound for a script a person runs by hand
+from their project. It is wrong for every way this project is actually used.
+
+Two facts, both discovered by testing rather than reasoning:
+
+* An MCP server is spawned by a client that gives no promise about its working
+directory. The protocol passes none.
+* A CodeWhale plugin hook runs in the *active workspace*, and a plugin hook may
+  not set `working_dir` -- `crates/engine/src/hooks/config.rs` rejects it by
+  name. So the hook inherited whatever project happened to be open.
+
+Together those made one database per directory. The failure is silent in the
+worst way: `recall-hook` exits 0 and prints nothing when nothing matches, so a
+hook reading the wrong file is indistinguishable from a hook correctly finding
+nothing. Real use confirms the intent: the author's store holds 3,000+ sessions
+from many projects, which is what makes cross-project recall work at all.
+
+**Decision: the fallback is the platform's per-user data directory, and it is
+absolute.** Precedence is unchanged -- `--db`, then `BRAIN4AGENT_DB`, then this:
+
+| platform | path |
+|---|---|
+| Windows | `%LOCALAPPDATA%\brain4agent\brain.db` |
+| macOS | `~/Library/Application Support/brain4agent/brain.db` |
+| Linux | `$XDG_DATA_HOME/brain4agent/brain.db`, else `~/.local/share/...` |
+
+`LOCALAPPDATA` rather than `APPDATA` on Windows: a roaming profile copies the
+directory between machines, and a SQLite file with a live `-wal` sibling does not
+survive that copy reliably. Three `sys.platform` branches and `os.environ`, no
+`platformdirs` -- the core keeps `dependencies = []` (D-004). `MemoryStore`
+already creates parents (`Path.mkdir(parents=True, exist_ok=True)`), so a first
+run needs no init step; verified against a non-existent nested path.
+
+**One definition, in `brain4agent.paths`.** `cli.py` and `mcp_server.py` each
+carried a copy. Two copies of a default is precisely how a CLI writes to one file
+while the server reads another -- the shape of D-031 and D-034, where the answer
+was a confident "not in memory" about something that was in memory.
+`MemoryStore`'s own `"brain.db"` parameter default stays: a library may not guess
+where a caller's data belongs, and every test passes a path explicitly.
+
+**Migration is a command, not a side effect.** `relocate-db` copies, dry-run by
+default. Silently moving a file on someone else's disk is not a decision a default
+may make, and a wrong guess costs them the memories they came for. It refuses to
+overwrite a target that already holds memories without `--force`, which keeps the
+replaced file as `.replaced`.
+
+The copy goes through SQLite's `backup()` API rather than `shutil.copy2`, because
+in WAL mode a commit lands in the `-wal` sibling before any checkpoint: copying
+the main file alone can produce a database missing its newest writes with no
+error. Measured while writing the test -- 4 commits, `-wal` present during the
+write, and a plain file copy yields 0 visible rows in that window. The source is
+never modified or deleted; verified by counting rows on both sides (3,150 rows
+copied from a copy of the real store, source unchanged).
+
+**Tests, and what proved them.** 19 tests in `tests/test_paths.py` cover each
+platform branch, that the default is absolute, that it does not move when the
+working directory changes, and every `relocate-db` path. Five mutations each turn
+the suite red: relative fallback restored, Windows preferring `APPDATA`, a second
+default grown back in `mcp_server.py`, a plain file copy instead of the backup
+API, and overwriting a populated target.
+
+One mutation initially produced "1 error" rather than a test failure -- the
+mutated module failed to import, so nothing was actually asserted. Re-run with a
+syntactically valid plain-copy mutation, the WAL test failed by name. The first
+result looked like a catch and was not one.
+
+**Rejected.** (a) `~/brain4agent/brain.db` on every platform: simpler, but it puts
+application data in a home directory on Windows and ignores the macOS convention.
+(b) Searching upward for a `.brain4agent/` directory, the way `git` finds a repo:
+that restores the per-project split that caused the bug, and a hook still cannot
+choose which project it is in. (c) Auto-migrating on first run: convenient, and
+exactly the kind of guess that silently adopts a stranger's database if the
+working directory happens to contain one.

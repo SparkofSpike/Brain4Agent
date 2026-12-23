@@ -78,6 +78,38 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   restore keep it, and existing databases gain it through the normal
   `_migrate` path with an empty value -- no guessed provenance.
 
+### Changed
+
+- **The default database is no longer `./brain.db`.** With no `--db` and no
+  `BRAIN4AGENT_DB`, the store now goes to the per-user data directory:
+  `%LOCALAPPDATA%\brain4agent\brain.db` on Windows (not `APPDATA`, which a
+  roaming profile copies between machines, WAL sibling included), `~/Library/
+  Application Support/brain4agent/brain.db` on macOS, and `$XDG_DATA_HOME/
+  brain4agent/brain.db` (falling back to `~/.local/share`) elsewhere. The
+  precedence order is unchanged; only the last resort moved, and it is now
+  absolute.
+
+  The relative default was wrong for how this tool is used rather than merely
+  inconvenient. An MCP server is spawned by a client with no promise about its
+  working directory, and a CodeWhale plugin hook runs in the active workspace --
+  where a plugin may not set `working_dir`. Every project therefore got its own
+  database, each one looking correctly installed and empty, and the hook's
+  designed silence made "wrong file" indistinguishable from "nothing relevant".
+
+  `brain4agent.paths` is now the single definition, imported by both `cli.py` and
+  `mcp_server.py`; previously each carried its own copy, which is how a CLI ends
+  up writing where the server does not read. `MemoryStore`'s own `"brain.db"`
+  parameter default is deliberately unchanged: a library may not guess where a
+  caller's data belongs.
+
+- `relocate-db` copies a database left at the old relative location to the
+  platform default. It is never automatic -- silently moving a file on someone
+  else's disk is not a decision a default may make. Dry run by default; `--apply`
+  copies; a target that already holds memories is refused unless `--force`, which
+  keeps the replaced file as `.replaced`. The copy uses SQLite's backup API, not
+  `shutil.copy2`: commits still only in the `-wal` sibling would otherwise be
+  lost without an error. The source is never modified or deleted.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

@@ -80,9 +80,19 @@ Add this to the client's MCP configuration and restart it:
 } }}
 ```
 
-`BRAIN4AGENT_DB` defaults to `brain.db` in the working directory. Keep one
-database per project, and use the same path for the whole task — a memory
-written to one file is invisible from another.
+`BRAIN4AGENT_DB` overrides everything; without it the database goes to the
+per-user data directory -- `%LOCALAPPDATA%\brain4agent\brain.db` on Windows,
+`~/Library/Application Support/brain4agent/brain.db` on macOS, and
+`$XDG_DATA_HOME/brain4agent/brain.db` on Linux. One store per user, shared across
+projects, which is what makes recall work when a task spans repositories.
+
+It used to default to `brain.db` in the working directory, and that was a bug for
+how this tool is actually used: an MCP server is spawned with no promise about
+its working directory, and a CodeWhale plugin hook runs in the active workspace
+(which a plugin may not pin). Every project ended up with its own database, each
+looking correctly installed and empty. If you used the old default, copy your
+file forward with `brain4agent relocate-db --from <old path> --apply` -- it never
+deletes or modifies the source.
 
 Ten tools:
 

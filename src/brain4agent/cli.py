@@ -14,25 +14,16 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import os
+import sqlite3
 import sys
 from pathlib import Path
 
 from brain4agent.evidence import describe
+from brain4agent.paths import default_db, platform_db_path
 from brain4agent.read import read as read_memory
 from brain4agent.store import MemoryStore
 
-DEFAULT_DB = "brain.db"
-
-
-def default_db() -> Path:
-    """``BRAIN4AGENT_DB`` if set, else ``./brain.db``.
-
-    Relative-by-default on purpose: a memory database that quietly writes to the
-    home directory is hard to find and easy to lose.
-    """
-    env = os.environ.get("BRAIN4AGENT_DB")
-    return Path(env) if env else Path(DEFAULT_DB)
+__all__ = ["default_db", "main", "build_parser"]
 
 
 def _open(args: argparse.Namespace) -> MemoryStore:
@@ -512,6 +503,114 @@ def cmd_compact(args: argparse.Namespace) -> int:
         store.close()
 
 
+def cmd_relocate_db(args: argparse.Namespace) -> int:
+    """Copy an existing database to this platform's default location.
+
+    The default used to be ``./brain.db``, so anyone who used this before the
+    change has a database sitting in whichever directory they happened to run
+    the CLI from. Nothing moves it automatically: silently relocating a file on
+    someone else's disk is not a decision a default may make, and guessing wrong
+    costs them the memories they came for.
+
+    The copy goes through SQLite's own backup API rather than a file copy. In WAL
+    mode the newest commits are in the ``-wal`` sibling, not the main file, so
+    copying ``brain.db`` alone can produce a database that is missing the most
+    recent writes with no error to show for it.
+
+    The source is never deleted and never modified. If the copy verifies, this
+    prints the source path and leaves removing it to the person.
+    """
+    source = Path(args.source) if args.source else Path("brain.db")
+    target = Path(args.target) if args.target else platform_db_path()
+
+    if not source.is_file():
+        print(f"no database at {source}", file=sys.stderr)
+        print(
+            "pass --from <path> if it lives somewhere else; `stats` prints the `db` line",
+            file=sys.stderr,
+        )
+        return 1
+
+    if source.resolve() == target.resolve():
+        print(f"source and target are the same file: {source}", file=sys.stderr)
+        return 1
+
+    # Read-only, so a typo cannot create an empty database at the source path.
+    try:
+        con = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True)
+        try:
+            rows = con.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            sessions = con.execute("SELECT COUNT(DISTINCT session_id) FROM memories").fetchone()[0]
+        finally:
+            con.close()
+    except sqlite3.DatabaseError as exc:
+        print(f"not a readable Brain4Agent database: {source} ({exc})", file=sys.stderr)
+        return 1
+
+    target_exists = target.is_file()
+    target_rows = 0
+    if target_exists:
+        try:
+            con = sqlite3.connect(f"file:{target.as_posix()}?mode=ro", uri=True)
+            try:
+                target_rows = con.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            finally:
+                con.close()
+        except sqlite3.DatabaseError:
+            target_rows = -1
+
+    print(f"from    {source}")
+    print(f"        {rows:,} memories in {sessions:,} sessions")
+    print(f"to      {target}")
+    if not target_exists:
+        print("        (does not exist yet)")
+    elif target_rows:
+        print(f"        {target_rows:,} memories already there")
+
+    if target_exists and target_rows != 0 and not args.force:
+        print("", file=sys.stderr)
+        print(
+            "target already has memories; refusing to overwrite. Merge by hand, or pass "
+            "--force to replace it (the old file is kept as .replaced)",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not args.apply:
+        print("(dry run -- pass --apply to copy)")
+        return 0
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target_exists:
+        backup_path = target.with_suffix(target.suffix + ".replaced")
+        target.replace(backup_path)
+        print(f"kept    {backup_path}")
+
+    src = sqlite3.connect(str(source))
+    dst = sqlite3.connect(str(target))
+    try:
+        src.backup(dst)
+        copied = dst.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+    finally:
+        dst.close()
+        src.close()
+
+    if copied != rows:
+        print(
+            f"copy did not verify: source has {rows:,} memories, target has {copied:,}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"copied  {copied:,} memories")
+    print("")
+    print("The source is untouched. Point the MCP server and the hook at the new file,")
+    print("or unset BRAIN4AGENT_DB so they fall back to it:")
+    print(f"  {target}")
+    print("Then delete the old file once `stats` shows what you expect.")
+    return 0
+
+
 def cmd_prune(args: argparse.Namespace) -> int:
     """Keep only the most recently written sessions."""
     store = _open(args)
@@ -899,6 +998,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="rewrite the file and truncate the WAL; without it this only reports",
     )
     c.set_defaults(func=cmd_compact)
+
+    mv = sub.add_parser(
+        "relocate-db",
+        help="copy a database left at ./brain.db to this platform's default location",
+    )
+    mv.add_argument(
+        "--from",
+        dest="source",
+        metavar="PATH",
+        help="the database to copy (default: ./brain.db in the current directory)",
+    )
+    mv.add_argument(
+        "--to",
+        dest="target",
+        metavar="PATH",
+        help="where to copy it (default: the platform default location)",
+    )
+    mv.add_argument(
+        "--apply",
+        action="store_true",
+        help="actually copy; without it this only reports what would move",
+    )
+    mv.add_argument(
+        "--force",
+        action="store_true",
+        help="replace a target that already holds memories, keeping it as .replaced",
+    )
+    mv.set_defaults(func=cmd_relocate_db)
 
     r = sub.add_parser("restore", help="bring deleted memories back")
     r.add_argument("--session", help="restore every archived turn from a session")

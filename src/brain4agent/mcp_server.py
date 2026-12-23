@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from brain4agent import __version__
+from brain4agent.paths import default_db
 from brain4agent.read import read as read_memory
 from brain4agent.store import MemoryStore
 
@@ -386,11 +387,6 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
-
-
-def default_db() -> Path:
-    env = os.environ.get("BRAIN4AGENT_DB")
-    return Path(env) if env else Path("brain.db")
 
 
 class Server:

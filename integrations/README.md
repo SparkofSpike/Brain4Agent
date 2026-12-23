@@ -137,32 +137,49 @@ when GitHub is unreachable, which very nearly exhausts the 20 s timeout the
 Python form uses. If you take the `uvx` form, raise `timeout_secs` as shown and
 pin a tag -- an unpinned `git+` source makes `uvx` re-resolve HEAD on every run.
 
-**The one setup step, and how to skip it.** `BRAIN4AGENT_DB` has to be known
-to the hook. A plugin hook cannot set it: `struct Hook` in
-`crates/config/src/hooks.rs` carries `command`, `condition`, `timeout_secs`,
-`background`, `continue_on_error` and `name` — there is no `env` field. Without
-the variable the CLI falls back to `./brain.db`, which in a plugin hook means one
-database per workspace, silently, forever.
+**Where the database lives.** `BRAIN4AGENT_DB` still overrides everything, but
+it is no longer required. Without it the CLI falls back to a per-user data
+directory -- `%LOCALAPPDATA%\brain4agent\brain.db` on Windows,
+`~/Library/Application Support/brain4agent/brain.db` on macOS,
+`$XDG_DATA_HOME/brain4agent/brain.db` on Linux -- which is absolute, so a plugin
+hook finds it no matter which workspace happens to be active.
 
-`tools/install-codewhale-plugin.ps1` solves that in one command. `--db` is a
-*global* argument on Brain4Agent's root parser, so `brain4agent --db <path>
-recall-hook` is valid, and the script bakes that path into the bundle's hook
+That default used to be `./brain.db`. A plugin hook runs in the active workspace
+and may not set `working_dir`, so the old default meant one database per project,
+each looking correctly installed and empty. The hook is silent when nothing
+matches, so a wrong file and an empty memory were indistinguishable from the
+outside.
+
+If you already have memories at the old location, copy them forward with:
+
+```sh
+brain4agent relocate-db --from <old path> --apply
+```
+
+It uses SQLite's backup API rather than a file copy (commits still sitting in the
+`-wal` sibling would otherwise be lost with no error), verifies the row count,
+and never deletes or modifies the source.
+
+**Pinning it explicitly, when you want to.** `--db` is a *global* argument on
+Brain4Agent's root parser, so `brain4agent --db <path> recall-hook` is valid, and
+`tools/install-codewhale-plugin.ps1` bakes a chosen path into the bundle's hook
 command before installing:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\install-codewhale-plugin.ps1
 ```
 
-With no `-DbPath` it reads the path already configured for the `b4a` MCP server
-in `~/.codewhale/mcp.json`, so the hook and the MCP server read the same store —
-two stores is the D-031 failure, where an agent asks one, is told "no such
-memory", and the memory was in the other. It installs, verifies the generated
-TOML parses, runs the hook through `cmd /C` the way CodeWhale will, and reports
-whether anything was injected.
+With no `-DbPath` it reuses the path already configured for the `b4a` MCP server
+in `~/.codewhale/mcp.json`. That matters beyond convenience: two stores is the
+D-031 failure, where an agent asks one server, is told "no such memory", and the
+memory was in the other. It installs, verifies the generated TOML parses, runs the
+hook through `cmd /C` the way CodeWhale will, and reports whether anything was
+injected.
 
-A plugin hook may not set `working_dir`, and it runs in the active workspace, so
-a *relative* path in the hook command would mean one database per workspace.
-`tests/test_plugin_bundle.py` keeps the shipped bundle free of one.
+A plugin hook still may not set `working_dir`, and it runs in the active
+workspace, so a *relative* path in the hook command would mean one database per
+workspace. `tests/test_plugin_bundle.py` keeps the shipped bundle free of one, and
+`tests/test_paths.py` keeps the fallback absolute.
 
 **The trust step is yours, not an agent's.** Run the installer in your own
 terminal. CodeWhale marks every process an agent starts with
