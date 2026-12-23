@@ -5040,10 +5040,18 @@ common case. `test_the_self_contained_form_stays_documentable` and
 command offline; four mutations (unpinned source, missing timeout, deleted
 fallback, uvx promoted to active) each turn the suite red.
 
-**No tag to pin yet.** `v0.4.0` predates the bundle, so every documented pin
-uses the commit `2dc3791` via `git:github.com/...@<sha>`, which was tested and
-installs. The docs say plainly that a tag reference would 404 today rather than
-printing one that looks authoritative and fails.
+**The pin is a tag now.** `v0.4.0` predates the bundle, so during development the
+documented pin was the commit `2dc3791`. After the 0.5.0 release every documented
+pin names `v0.5.0` instead: a tag is what a reader can check against the
+changelog, and `git ls-tree v0.5.0` proves it contains the bundle.
+
+The `uvx` fallback pins the PyPI version rather than the git tag, for a measured
+reason. `uvx --from Brain4Agent==0.5.0` resolves a wheel from uv's cache and
+measured 2352 ms; `uvx --from git+...@v0.5.0` measured 20107 ms on a cold cache,
+because it clones and builds from source. 20107 ms against a 20 s hook timeout is
+not a slow hook, it is a broken one. The tag is still the right pin for
+`plugins install`, which downloads once at install time rather than on every
+prompt.
 
 **Still true from D-068.** Trust is the person's: `plugins trust` refuses an
 agent-issued approval, so an install run from an agent session stops at that step

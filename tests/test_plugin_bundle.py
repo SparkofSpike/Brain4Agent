@@ -232,17 +232,19 @@ class TestHookComponent:
         """The `uvx` fallback is a comment, so nothing else would notice it rotting.
 
         It exists for a machine with no `pip install Brain4Agent`: `uvx` fetches
-        the package on first use, the way `npx -y` does. Two properties make it
-        usable, and both are easy to lose in an edit:
+        the package on first use, the way `npx -y` does. Three properties make it
+        usable, and all are easy to lose in an edit:
 
-        * the source is pinned to an exact revision. An unpinned `git+` source
-          makes uvx re-resolve HEAD on every prompt; measured at 18847 ms with
-          GitHub unreachable, against a 20 s hook timeout.
-        * it carries its own larger `timeout_secs`, because the first run clones
-          and builds and the 20 s the Python form uses is not enough.
+        * the source is pinned, either as a PyPI version (`==0.5.0`) or as an
+          exact git revision (`@v0.5.0`). An unpinned source makes uvx re-resolve
+          HEAD on every prompt. Measured: a git source costs 20107 ms cold, which
+          alone exhausts the 20 s hook timeout; the PyPI wheel costs 2352 ms.
+        * it carries its own larger `timeout_secs`, because the first fetch is
+          not instant and the 20 s the Python form uses is not enough.
+        * it is commented out. The local `python -m` form is the default.
 
-        The command is commented out on purpose: it is the slower form. This test
-        keeps it present and correct, not active.
+        Either pin satisfies this test. The shape that does not is a bare name or
+        a branch, which is the one that silently drifts.
         """
         files = [BUNDLE / "hooks" / "b4a-recall.toml", STANDALONE_HOOKS]
         for path in files:
@@ -255,10 +257,14 @@ class TestHookComponent:
             assert commands, f"{path.name} no longer documents the uvx fallback"
             for line in commands:
                 assert "recall-hook" in line
-                # A tag or commit after '@', never a bare repository URL.
-                assert re.search(r"Brain4Agent@[0-9a-zA-Z._-]+", line), (
-                    f"{path.name}: the uvx source must pin an exact revision; "
-                    "an unpinned source re-resolves HEAD on every prompt"
+                pypi_pin = re.search(r"Brain4Agent==\d+\.\d+\.\d+", line)
+                git_pin = re.search(r"Brain4Agent@[0-9a-zA-Z._-]+", line)
+                assert pypi_pin or git_pin, (
+                    f"{path.name}: the uvx source must pin an exact version or "
+                    "revision; an unpinned source re-resolves on every prompt"
+                )
+                assert "@main" not in line and "@master" not in line, (
+                    f"{path.name}: a branch pin drifts; pin a version or tag"
                 )
             assert "# timeout_secs = " in text, (
                 f"{path.name}: the uvx form needs its own larger timeout"

@@ -90,14 +90,15 @@ directory to install. `github:` works here because the repository contains
 exactly one `plugin.json`; an archive with two or more is refused as a mono-repo,
 which is why the bundle lives at a fixed path and nothing else declares one.
 
-Pin an exact commit when you want a reproducible install. There is no release
-tag containing this bundle yet -- `v0.4.0` predates the plugin directory -- so a
-tag reference would 404 today. Use the commit, and switch to a tag once one is
-tagged:
+Pin a released tag when you want a reproducible install:
 
 ```sh
-codewhale plugins install "git:github.com/SparkofSpike/Brain4Agent@2dc3791a7fed2416ad87d60ae15ed56071c89b9a"
+codewhale plugins install "git:github.com/SparkofSpike/Brain4Agent@v0.5.0"
 ```
+
+That is the first tag containing this bundle. `v0.4.0` predates the plugin
+directory entirely, so pinning it installs nothing usable -- which is why
+`v0.5.0` is the oldest tag the docs name.
 
 A newly installed bundle arrives **disabled and untrusted**, and both have to be
 cleared before the hook fires:

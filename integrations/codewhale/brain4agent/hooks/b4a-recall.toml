@@ -54,15 +54,15 @@ continue_on_error = true
 #
 # Measured, which is why it is not the default:
 #   - warm, cached        4458-5179 ms per prompt (vs 2902 ms for `python -m`)
-#   - GitHub unreachable 18847 ms, which nearly exhausts the 20 s timeout
+#   - git source, cold   20107 ms -- it clones and builds, and that alone eats
+#                        the entire 20 s timeout this file otherwise uses
 #
-# Pin an exact revision, never a branch: an unpinned `git+` source makes uvx
-# re-resolve HEAD on every run, which is where most of the 18847 ms goes. Pin a
-# release tag once one contains this bundle -- v0.4.0 predates it, so a tag
-# reference would 404 today and a commit is what actually resolves. The first
-# run clones and builds, so raise timeout_secs if you use this form.
+# Pin the PyPI version, not a git revision. `Brain4Agent==0.5.0` is a wheel in
+# uv's cache after one fetch and measured 2352 ms; `git+...@v0.5.0` measured
+# 20107 ms because it resolves and builds from source. A branch pin is worse
+# still: uvx re-resolves HEAD on every prompt.
 #
-# command = 'uvx --from git+https://github.com/SparkofSpike/Brain4Agent@2dc3791a7fed2416ad87d60ae15ed56071c89b9a brain4agent recall-hook --top-k 3 --max-chars 1500'
+# command = 'uvx --from Brain4Agent==0.5.0 brain4agent recall-hook --top-k 3 --max-chars 1500'
 # timeout_secs = 120
 
 # Restrict the injection to what one agent wrote -- useful when several agents
