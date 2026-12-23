@@ -37,6 +37,17 @@ timeout_secs = 20
 # A memory lookup that fails must never cost the user their prompt.
 continue_on_error = true
 
+# The self-contained form, for a machine with no Brain4Agent installed. `uvx`
+# fetches and caches the package on first use, the same arrangement as
+# `npx -y`. Measured: 4458-5179 ms per prompt when warm (against 2902 ms for
+# `python -m`), and 18847 ms when GitHub is unreachable -- so it needs a larger
+# timeout, and it is the fallback rather than the default. Pin an exact
+# revision, not a branch, or uvx re-resolves HEAD on every run. v0.4.0 predates
+# this hook, so a tag reference would 404; the commit below is what resolves.
+#
+# command = 'uvx --from git+https://github.com/SparkofSpike/Brain4Agent@2dc3791a7fed2416ad87d60ae15ed56071c89b9a brain4agent recall-hook --top-k 3 --max-chars 1500'
+# timeout_secs = 120
+
 # Restrict the injection to what one agent wrote -- useful when several agents
 # share one database. Repeat --writer for several; matching is exact.
 #

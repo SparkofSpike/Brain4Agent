@@ -10,17 +10,40 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - CodeWhale plugin bundle (`integrations/codewhale/brain4agent/`): the recall
   hook and the memory skill delivered as one installable unit --
-  `/plugin install ./integrations/codewhale/brain4agent`, then `/plugin validate`,
-  `/plugin enable`, `/plugin trust <content-sha>.<capability-sha>`, and `/plugin enable`
-  again, because a fresh bundle arrives disabled *and* untrusted. `BRAIN4AGENT_DB`
-  must be set in the environment CodeWhale starts from: a plugin hook runs in the
-  active workspace and may not set `working_dir`, and absolute paths in arguments
-  are rejected by plugin validation, so the database path cannot live in the
-  bundle. No `mcp.json`: a plugin-contributed stdio server inherits only the
-  scrubbed base environment, and a second memory server alongside the
-  hand-configured one is the D-031 misjudgement. `tests/test_plugin_bundle.py`
-  locks the closed manifest schema, the hook restrictions, and that the bundled
-  skill is byte-identical to `integrations/skills/brain4agent/SKILL.md` (D-067).
+  `codewhale plugins install github:SparkofSpike/Brain4Agent`, then
+  `plugins trust` and `plugins enable`, because a fresh bundle arrives disabled
+  *and* untrusted. Installed from a public source rather than a local directory:
+  a setup step that starts with a repository checkout is not an install. The
+  client fetches the archive and picks the bundle out of it, which works because
+  the tree contains exactly one `plugin.json` (D-069). The shipped command is the
+  local `python -m brain4agent recall-hook` form at 2902 ms per prompt; the
+  self-contained `uvx` form stays in both hooks files as a commented fallback
+  with its own 120 s timeout, because it measured 4458-5179 ms warm and 18847 ms
+  when GitHub is unreachable, against a 20 s hook budget. The shipped bundle
+  carries no database path: a plugin hook cannot set `BRAIN4AGENT_DB` for itself
+  (`struct Hook` has no `env` field) and may not set `working_dir`, so a path in
+  the bundle would be one machine's path, and a relative one would mean one
+  database per workspace. No `mcp.json`: a plugin-contributed stdio server
+  inherits only the scrubbed base environment, and a second memory server
+  alongside the hand-configured one is the D-031 misjudgement.
+  `tests/test_plugin_bundle.py` locks the closed manifest schema, the hook
+  restrictions, that the bundled skill is byte-identical to
+  `integrations/skills/brain4agent/SKILL.md`, and that the active hook never
+  fetches (D-067).
+
+- `tools/install-codewhale-plugin.ps1`: install the plugin and pin its database
+  in one command. It copies the bundle, writes `--db <absolute path>` into the
+  copy's hook command, installs that copy, validates the generated TOML, and runs
+  the hook through `cmd /C` to report whether anything was injected. With no
+  `-DbPath` it reuses the path already configured for the `b4a` MCP server in
+  `~/.codewhale/mcp.json`, so both read one store. This corrects D-067: an
+  absolute path in a *hook* argument is not rejected -- that rule governs
+  `mcp_servers` argv -- and `--db` is a global argument, so `brain4agent --db
+  <path> recall-hook` is valid. The path goes into a TOML *literal* string,
+  because a basic one turns `\t` in a path segment into a tab. Trust is left to
+  the person: `plugins trust` refuses an agent-issued approval, so a script run
+  from an agent session installs and then prints the two commands to run by hand
+  (D-068).
 
 - CodeWhale `message_submit` hook: `recall-hook` reads the submission as JSON
   on stdin and prints `{"text": "<memory block>\n\n<original prompt>"}` when

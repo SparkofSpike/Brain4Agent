@@ -75,46 +75,112 @@ hooks/b4a-recall.toml    # the message_submit hook
 skills/brain4agent/      # a byte-identical copy of the skill
 ```
 
-Install it with the client's own command, which copies the directory into
-`~/.codewhale/plugins/brain4agent/`:
+Install it from the public repository -- no checkout, no build, nothing to
+clone. The client fetches the archive, finds the one `plugin.json` inside it, and
+copies that bundle to `~/.codewhale/plugins/brain4agent/`:
 
 ```sh
-/plugin install ./integrations/codewhale/brain4agent
+codewhale plugins install github:SparkofSpike/Brain4Agent
 ```
 
-Dropping the directory there by hand works too, followed by `/plugin reload`.
-Either way a newly installed bundle arrives **disabled and untrusted**, and both
-have to be cleared before the hook fires:
+That is the whole download step. The spec forms the client accepts are
+`github:owner/repo`, `git:github.com/owner/repo@tag`, `npm:package@1.2.3`, and a
+plain archive URL with an optional `#path=<bundle-dir>` fragment selecting which
+directory to install. `github:` works here because the repository contains
+exactly one `plugin.json`; an archive with two or more is refused as a mono-repo,
+which is why the bundle lives at a fixed path and nothing else declares one.
+
+Pin an exact commit when you want a reproducible install. There is no release
+tag containing this bundle yet -- `v0.4.0` predates the plugin directory -- so a
+tag reference would 404 today. Use the commit, and switch to a tag once one is
+tagged:
 
 ```sh
-/plugin validate brain4agent   # schema and component check, changes nothing
-/plugin enable brain4agent     # first run opens the review screen
-/plugin trust brain4agent <content-sha256>.<capability-sha256>
-/plugin enable brain4agent     # now it contributes hooks and skills
+codewhale plugins install "git:github.com/SparkofSpike/Brain4Agent@2dc3791a7fed2416ad87d60ae15ed56071c89b9a"
 ```
 
-The review screen prints the exact `trust` command, including both full
-digests. Copy that line rather than the shortened form shown in the listing —
-the token is the pair of full SHA-256 receipts of what you just reviewed. Trust
-does not enable and enable does not trust; the two flags are separate, and
-`/plugin disable` keeps trust while `/plugin revoke` keeps the enable bit but
-stops the bundle until it is reviewed again.
+A newly installed bundle arrives **disabled and untrusted**, and both have to be
+cleared before the hook fires:
 
-**The one step the plugin cannot do for itself.** `BRAIN4AGENT_DB` has to be
-set in the environment CodeWhale was started from:
+```sh
+codewhale plugins trust brain4agent    # shows the capability review, then asks
+codewhale plugins enable brain4agent
+```
+
+In a session the same three steps are `/plugin validate`, `/plugin trust` and
+`/plugin enable`. Trust does not enable and enable does not trust; the two flags
+are separate, and `/plugin disable` keeps trust while `/plugin revoke` keeps the
+enable bit but stops the bundle until it is reviewed again.
+
+**The trust step is deliberately the person's.** `codewhale plugins trust`
+refuses an approval issued by an agent -- *"The agent may approve only a plugin
+it installed with `codewhale install` from a folder inside its project"* -- and
+`CODEWHALE_AGENT_PROJECT` is how it knows. An agent can run the install; it
+cannot grant the authority. That is the design, not a limitation to work around.
+
+**Which hook form, and why there are two.** The shipped command is
+`python -X utf8 -m brain4agent recall-hook`, which assumes `pip install
+Brain4Agent` has been run. Measured at 2902 ms per prompt.
+
+The bundle also documents a self-contained form built on `uvx`, which needs no
+Python installation at all -- it fetches and caches the package on first use,
+the same arrangement as `npx -y`:
+
+```
+command = "uvx --from git+https://github.com/SparkofSpike/Brain4Agent@<commit> brain4agent recall-hook ..."
+timeout_secs = 120
+```
+
+It is not the default because it measured worse in the two ways that matter for
+a hook that runs on every prompt: 4458-5179 ms warm against 2902 ms, and 18847 ms
+when GitHub is unreachable, which very nearly exhausts the 20 s timeout the
+Python form uses. If you take the `uvx` form, raise `timeout_secs` as shown and
+pin a tag -- an unpinned `git+` source makes `uvx` re-resolve HEAD on every run.
+
+**The one setup step, and how to skip it.** `BRAIN4AGENT_DB` has to be known
+to the hook. A plugin hook cannot set it: `struct Hook` in
+`crates/config/src/hooks.rs` carries `command`, `condition`, `timeout_secs`,
+`background`, `continue_on_error` and `name` — there is no `env` field. Without
+the variable the CLI falls back to `./brain.db`, which in a plugin hook means one
+database per workspace, silently, forever.
+
+`tools/install-codewhale-plugin.ps1` solves that in one command. `--db` is a
+*global* argument on Brain4Agent's root parser, so `brain4agent --db <path>
+recall-hook` is valid, and the script bakes that path into the bundle's hook
+command before installing:
 
 ```powershell
-$env:BRAIN4AGENT_DB = '/path/to/brain.db'   # absolute; on Windows that means a
-                                           # drive-letter path
-codewhale
+powershell -ExecutionPolicy Bypass -File tools\install-codewhale-plugin.ps1
 ```
 
-The database path cannot live in the bundle. A plugin hook runs in the active
-workspace and may not set `working_dir`, so a relative path would mean one
-database per workspace; and plugin validation rejects absolute paths in
-arguments. Without the variable the CLI falls back to `./brain.db`, which is
-rarely what you want. `tests/test_plugin_bundle.py` locks both restrictions so
-a future edit cannot quietly reintroduce them.
+With no `-DbPath` it reads the path already configured for the `b4a` MCP server
+in `~/.codewhale/mcp.json`, so the hook and the MCP server read the same store —
+two stores is the D-031 failure, where an agent asks one, is told "no such
+memory", and the memory was in the other. It installs, verifies the generated
+TOML parses, runs the hook through `cmd /C` the way CodeWhale will, and reports
+whether anything was injected.
+
+A plugin hook may not set `working_dir`, and it runs in the active workspace, so
+a *relative* path in the hook command would mean one database per workspace.
+`tests/test_plugin_bundle.py` keeps the shipped bundle free of one.
+
+**The trust step is yours, not an agent's.** Run the installer in your own
+terminal. CodeWhale marks every process an agent starts with
+`CODEWHALE_AGENT_PROJECT`, and `plugins trust` refuses an agent-issued approval:
+*"The agent may approve only a plugin it installed with `codewhale install` from
+a folder inside its project"*. A script run from an agent session will install
+fine and then print the two commands for you to run yourself.
+
+**Why a pinned path is written as a TOML literal string.** A basic (double-quoted)
+TOML string treats a backslash as an escape, so a Windows path cannot be written
+there: a segment like `\temp` is read as a tab followed by `emp`, and a segment
+starting with a backslash-letter pair TOML does not recognise fails to parse
+outright. Neither failure is caught at install time -- `plugins install` does not
+parse the hooks file at all, which a negative control showed by installing a
+bundle whose hooks file sets the explicitly rejected `working_dir`. The rejection
+only fires when hooks load. The installer therefore validates the generated TOML
+itself with `tomllib`, and emits the command inside single quotes, where a
+backslash is just a backslash.
 
 **Why there is no `mcp.json` here.** A plugin-contributed stdio server inherits
 only CodeWhale's scrubbed base environment, plus explicitly reviewed

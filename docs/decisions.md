@@ -4819,13 +4819,23 @@ environment. So `BRAIN4AGENT_DB` reaches the hook, but nothing in the bundle can
 know where the bundle is. The hook therefore cannot ship a database path at all.
 
 *No `working_dir` in a plugin hook.* Plugin hooks run in the active workspace,
-which is a different directory in every session. Combined with the above: an
-absolute path in an argument is rejected by plugin validation
-(`docs/zh_hans/PLUGIN_BUNDLES.md`), and a relative one would resolve against
-whatever workspace the session is in, giving one database per workspace -- which
-is worse than no memory, because each one looks empty. `BRAIN4AGENT_DB` from the
-host environment is the only correct source, and `integrations/README.md` says so
-in the one place a user reads setup steps.
+which is a different directory in every session, and `crates/engine/src/hooks/config.rs`
+rejects a plugin hooks file that sets one. A *relative* database path would
+therefore resolve against whatever workspace the session is in, giving one
+database per workspace -- worse than no memory, because each one looks empty.
+
+⚠️ **Corrected by D-068.** This entry originally went on to say that an absolute
+path in an argument is rejected by plugin validation, citing
+`docs/zh_hans/PLUGIN_BUNDLES.md`, and concluded that `BRAIN4AGENT_DB` from the
+host environment was the only correct source. That was wrong. The "absolute
+arguments and parent traversal are rejected" sentence sits in the *MCP server*
+section of that document (lines 153-160, "Local stdio environment entries",
+"Every stdio argument"), and it governs `mcp_servers` arguments. It was read as a
+hooks rule and never tested. D-068 tested it: a hook command carrying an
+absolute `--db` installs, and the hook then injects. The shipped bundle still
+ships no path -- a path baked into a public bundle would be one machine's -- but
+the path no longer has to come from the environment, because the installer can
+write it into a per-install copy.
 
 *No `mcp.json` in this bundle.* A plugin-contributed stdio server inherits only
 CodeWhale's scrubbed base environment plus explicitly reviewed `${SOURCE_ENV}`
@@ -4890,3 +4900,154 @@ host reads `plugin.json` first and it is the format with a published schema.
 user's configuration, not a library default, and a hardcoded identity would
 attribute every memory to one agent across a shared database. The commented
 alternative stays in the hooks file.
+
+## D-068 The installer writes the database path into a per-install bundle
+
+**Context.** D-067 left one manual step: `BRAIN4AGENT_DB` had to be set in the
+shell that launches CodeWhale, because a plugin hook cannot set an environment
+variable for itself (`struct Hook` in `crates/config/src/hooks.rs` carries
+`command`, `condition`, `timeout_secs`, `background`, `continue_on_error`,
+`name` -- no `env` field). A setup step that depends on remembering to export a
+variable before launching a program is a step people skip once and then wonder
+why memory never arrives: the hook stays silent by design, so a misconfigured
+hook looks exactly like a correctly configured one with nothing to say.
+
+**Decision: `tools/install-codewhale-plugin.ps1` copies the bundle, writes the
+path into the copy's hook command, and installs that.** The shipped bundle still
+carries no path -- it is public, and one machine's path does not belong in it --
+but the copy does, and the copy is what gets installed.
+
+This works because `--db` is a **global** argument on Brain4Agent's root parser
+(`cli.py`, `p.add_argument("--db", ...)` before the subparsers), so
+`brain4agent --db <path> recall-hook ...` parses. Had `--db` lived on a
+subcommand, the generated command would have failed at runtime while `plugins
+install` still reported success.
+
+**The correction that made this possible.** D-067 asserted that plugin
+validation rejects absolute paths in hook arguments, on the strength of
+`docs/PLUGIN_BUNDLES.md`. That is a misreading: the sentence sits in the MCP
+server section ("Local stdio environment entries", "Every stdio argument") and
+governs `mcp_servers` argv. The only hook-specific rejection in
+`crates/engine/src/hooks/config.rs` is `working_dir`. Tested rather than argued:
+a bundle whose hook command carries `--db D:/.../b4a.db` installs, and the hook
+then injects 2150 bytes for a matching prompt.
+
+**A test that would have been vacuous.** `plugins install` does *not* parse the
+hooks file -- proven by a negative control that installed a bundle whose hooks
+file sets the explicitly rejected `working_dir`, and watching it succeed with
+empty diagnostics. So "the absolute-path bundle installed cleanly" proves
+nothing on its own, and any install-time reasoning about hook validity is
+worthless. The rejection only fires when hooks load. The installer therefore
+validates its own output with `tomllib` instead of trusting the exit code.
+
+**Windows paths in TOML.** A basic (double-quoted) string cannot carry one:
+`\t` in a path segment becomes a tab and other unrecognised escapes fail the
+parse. Measured on a real drive-letter path: one containing a `\t` segment parses
+into a string with a tab where the backslash was, and one containing a segment
+TOML does not recognise as an escape raises `Unescaped '\' in a string`. The
+installer emits the command inside a **literal** string (single quotes) with
+forward slashes, which survives both.
+
+**Trust is the person's.** `plugins trust` refuses an agent-issued approval --
+*"The agent may approve only a plugin it installed with `codewhale install` from
+a folder inside its project"* -- and `CODEWHALE_AGENT_PROJECT` is how it knows.
+The installer is not `codewhale install`, so when it runs from an agent session
+the install succeeds and the trust step is refused. That is the mechanism
+working, not a bug: a bundle's authority should be granted by the person who
+reviewed it. The script detects the mark, warns, and prints the two commands to
+run by hand. It deliberately does **not** print a `--review-token`: the joined
+`content.capability` form is redacted in agent output anyway, and a token that
+appears in a transcript is a token an agent could have chosen.
+
+**Tests and their mutations.** Four tests in `TestInstallerScript` read the
+anchor regex and the quoting *out of the script* rather than duplicating them,
+so they exercise what the script actually does. Three mutations must each turn
+the suite red: a broken anchor, a reworded shipped command, and basic quotes
+instead of literal ones. The third initially came back **not caught** -- the
+rewrite test hardcoded the single quotes and was asserting itself. Reading the
+quoting from the script fixed it, and all three mutations are now caught.
+
+**Not verified from here.** Whether CodeWhale actually *schedules* the rewritten
+hook inside a live session. Everything above was measured by running the hook
+command directly and by inspecting the host's own source and CLI, not by
+observing an injection in a session. The script's final step runs the hook the
+way the host will (`cmd /C`, JSON on stdin) and reports the byte count, which
+closes most of that gap but not the dispatch itself.
+
+**Rejected.** (a) Making `recall-hook` read a path from a config file next to
+the bundle: plugin hooks cannot discover their own bundle root (D-067), so there
+is nowhere to look. (b) Adding `--db` to the `recall-hook` subparser instead of
+relying on the global: two places to look for one setting, and the global one
+already has to exist for every other command. (c) Writing the path into a
+system-wide environment variable from the installer: it would silently
+reconfigure every agent on the machine, including ones that use a different
+store.
+
+## D-069 The plugin installs from a public source, not from a checkout
+
+**Context.** D-067 and D-068 both assumed the person installing has the
+repository. They do not. "Install" in every plugin and MCP ecosystem means one
+command that names *where to download from*, not a path on the local disk --
+`npx -y`, `uvx`, `openclaw plugin add`. A setup step that begins "clone this
+repository" is a developer instruction wearing an installer's clothes, and it
+fails the only test that matters: someone with no Python project, no checkout,
+and no interest in our directory layout.
+
+**Decision: the documented install is `codewhale plugins install
+github:SparkofSpike/Brain4Agent`.** The client downloads the archive, finds the
+bundle root inside it, and places it under `~/.codewhale/plugins/brain4agent/`.
+Nothing is cloned, built, or pip-installed first.
+
+What the client accepts, read from `crates/plugins/src/install/mod.rs` and
+tested: `github:owner/repo`, `git:github.com/owner/repo@ref`, `npm:package@1.2.3`,
+`path:`, and a plain archive URL with an optional `#path=<dir>&sha256=<hex>`
+fragment. The `github:` form needs exactly one `plugin.json` in the archive --
+two or more is refused with "not a mono-repo", which is why the bundle sits at a
+fixed path and nothing else in the tree declares a manifest.
+
+**And the reason a one-liner was not enough on its own.** The bundle ships
+`python -X utf8 -m brain4agent recall-hook`, so the user also needs the package.
+Measured against the published `0.4.0`: that version predates `recall-hook`
+entirely -- `git ls-tree v0.4.0` has no `integrations/codewhale/` and its
+`cli.py` has no `recall-hook` -- so `pip install Brain4Agent` followed by this
+plugin yields a hook that fails with `invalid choice: 'recall-hook'`. Because the
+hook is silent on every failure by design, that looks exactly like a correctly
+installed hook with no matching memory. **A release containing `recall-hook` is a
+prerequisite for any install path, one-liner or not.**
+
+**Rejected: `uvx` as the shipped command.** The self-contained form is attractive
+-- `uvx --from git+... brain4agent` needs no Python setup at all, exactly like
+`npx -y` -- and it works: it resolves, builds, and injects a real 914-byte block
+against the real database. It was rejected on measurement, in the two ways a
+hook that runs on every prompt is actually paid for:
+
+| form | warm | GitHub unreachable |
+|---|---|---|
+| `python -m brain4agent` | 2902 ms | n/a |
+| `uvx --from git+...` | 4458-5179 ms | **18847 ms** |
+| `uvx --from Brain4Agent==0.4.0` | 1294-2730 ms | n/a |
+
+18847 ms against `timeout_secs = 20` is the disqualifier: a hook that spends its
+entire budget waiting on a git fetch does not inject memory, it delays every
+prompt. `uvx --offline` drops it to 397 ms, but that only helps once the cache is
+warm, which is not the state a new user is in.
+
+So both forms ship, and the fast one is active. The `uvx` command stays in both
+hooks files as a commented fallback with its own `timeout_secs = 120`, because
+the users it serves -- no package installed -- are real, they just are not the
+common case. `test_the_self_contained_form_stays_documentable` and
+`test_the_active_form_needs_no_fetch` keep the fallback pinned and the active
+command offline; four mutations (unpinned source, missing timeout, deleted
+fallback, uvx promoted to active) each turn the suite red.
+
+**No tag to pin yet.** `v0.4.0` predates the bundle, so every documented pin
+uses the commit `2dc3791` via `git:github.com/...@<sha>`, which was tested and
+installs. The docs say plainly that a tag reference would 404 today rather than
+printing one that looks authoritative and fails.
+
+**Still true from D-068.** Trust is the person's: `plugins trust` refuses an
+agent-issued approval, so an install run from an agent session stops at that step
+by design. The database path is still not in the shipped bundle; a one-liner
+installs the hook, and the path comes from `BRAIN4AGENT_DB` or from
+`tools/install-codewhale-plugin.ps1` for anyone who does have a checkout.
+
