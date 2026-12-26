@@ -60,6 +60,15 @@ _CONTENT_POS = frozenset(
     }
 )
 
+# Upper bound on the store's term -> session-frequency memo (D-075). A long-lived
+# MCP server answers queries forever, and every new question can bring words the
+# memo has not seen; without a cap it would grow with the number of distinct
+# query terms ever asked. At the bound the memo is emptied rather than evicted
+# entry by entry: the next query refills the handful of terms it needs, and the
+# bookkeeping stays a plain dict. LoCoMo's 1540 queries use 1964 distinct terms,
+# so the cap sits above the whole benchmark vocabulary.
+TERM_DF_CACHE_MAX = 4096
+
 
 class _MemoryLike(Protocol):
     id: str
@@ -270,6 +279,7 @@ def build_evidence(
     top_k: int,
     score_sources: dict[str, str] | None = None,
     corpus_texts: list[str] | None = None,
+    term_df_cache: dict[str, int] | None = None,
 ) -> SearchResult:
     """Turn ranked memory ids into ranked session evidence.
 
@@ -289,6 +299,13 @@ def build_evidence(
     failure class D-018 spent 27 false abstentions to name. So the era decides
     ranking, coverage and per-session ``missing_terms``; the full corpus decides
     ``corpus_missing`` and nothing else.
+
+    ``term_df_cache`` is an optional memo of term -> number of sessions in
+    ``session_text`` that contain it. ``MemoryStore`` owns one for its undated
+    view and empties it on every write that changes that view; a count is a pure
+    function of the view, so a hit is the answer the scan would have produced. It
+    is ignored on the dated path, where ``session_text`` is an era rebuilt for
+    the call and no cross-query view exists (D-075).
     """
     q_terms = question_terms(query)
 
@@ -300,15 +317,39 @@ def build_evidence(
     # Checked once against the joined corpus, not per session: 用户 missing from
     # one session says nothing, 用户 missing from every session says everything.
     texts = list(session_text.values())
-    whole = texts if corpus_texts is None else corpus_texts
-    joined = "\n".join(whole)
-    corpus_missing = [t for t in q_terms if t not in joined]
     # Frequency stays inside the era, unlike ``corpus_missing``: it exists to
     # explain this ranking, and a count drawn from memories the ranking refused
     # to consider reads as a contradiction ("freq 3" beside "no session shares
     # a term"). Under a dated read 0 is the meaningful number -- it says the
     # words are absent here, not that they are absent from the store.
-    term_frequencies = {t: sum(1 for x in texts if t in x) for t in q_terms}
+    #
+    # It is also counted first because on the undated path it already answers
+    # the two questions below. A question term holds no newline (it comes from
+    # a word tokeniser), so it occurs in the joined corpus if and only if some
+    # session holds it -- which is exactly what this count just measured. The
+    # join copied the whole store into one string on every query only to be
+    # scanned again for ``corpus_missing``, and ``corpus_terms`` walked every
+    # session per term a second time for a number this dict already holds.
+    if term_df_cache is not None and corpus_texts is None:
+        term_frequencies: dict[str, int] = {}
+        for t in q_terms:
+            d = term_df_cache.get(t)
+            if d is None:
+                d = sum(1 for x in texts if t in x)
+                if len(term_df_cache) >= TERM_DF_CACHE_MAX:
+                    term_df_cache.clear()
+                term_df_cache[t] = d
+            term_frequencies[t] = d
+    else:
+        term_frequencies = {t: sum(1 for x in texts if t in x) for t in q_terms}
+    if corpus_texts is None:
+        corpus_missing = [t for t in q_terms if not term_frequencies[t]]
+    else:
+        # A dated read is the one place the two inputs differ on purpose: the
+        # era decides the frequencies, the full corpus decides this (see the
+        # docstring). The join stays for that path alone.
+        joined = "\n".join(corpus_texts)
+        corpus_missing = [t for t in q_terms if t not in joined]
 
     if not hits:
         return SearchResult(
@@ -365,7 +406,8 @@ def build_evidence(
         if len(evidence) >= top_k:
             break
 
-    corpus_terms = sum(1 for t in q_terms if any(t in x for x in texts))
+    # How many question terms the era holds at all: a frequency above zero.
+    corpus_terms = sum(1 for t in q_terms if term_frequencies[t])
     related_terms: list[str] = []
     if evidence:
         counts: Counter[str] = Counter()

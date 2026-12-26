@@ -14,6 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from brain4agent import MemoryStore
+from brain4agent import evidence as evidence_module
 from brain4agent.evidence import Evidence, SearchResult, describe, question_terms
 
 
@@ -135,6 +136,93 @@ class TestSearch:
             by_session = {e.session_id: e.missing_terms for e in r.evidence}
             assert "部署" in by_session["s2"]
             assert "媒体" in by_session["s1"]
+
+
+class TestCorpusSummary:
+    def test_undated_read_derives_corpus_answers_from_frequencies(self, tmp_path: Path) -> None:
+        """``corpus_missing`` and ``corpus_terms`` are the frequencies read back (D-072).
+
+        On an undated read both are functions of ``term_frequencies``: a term is
+        corpus-missing exactly when its count is zero, and the corpus holds the
+        terms counted above zero. Drift between the two would mean a caller is
+        told a word is absent while it is ranked, or the reverse.
+        """
+        with _seeded(tmp_path) as store:
+            r = store.search("媒体投稿界面的部署目录 zzzqqq", top_k=3)
+            assert r.term_frequencies
+            assert set(r.corpus_missing) == {t for t, f in r.term_frequencies.items() if not f}
+            assert r.corpus_terms == sum(1 for f in r.term_frequencies.values() if f)
+
+    def test_dated_read_keeps_the_two_meanings_apart(self, tmp_path: Path) -> None:
+        """Frequency and coverage stay inside the era; missing stays about the store."""
+        with MemoryStore(tmp_path / "e.db") as store:
+            store.add("媒体投稿界面增加了定时投放功能", session_id="s1", valid_from="2026-01-01")
+            store.add("磁盘告警日志写入 /var/log/demo", session_id="s2", valid_from="2026-09-01")
+            r = store.search("媒体 磁盘 zzzqqq", top_k=5, as_of="2026-03-01")
+            assert r.term_frequencies.get("媒体") == 1
+            assert r.term_frequencies.get("磁盘") == 0
+            assert r.corpus_terms == sum(1 for f in r.term_frequencies.values() if f)
+            # 磁盘 exists in the store, only later than the era: not missing.
+            assert "磁盘" not in r.corpus_missing
+            assert "zzzqqq" in r.corpus_missing
+
+
+class TestTermFrequencyMemo:
+    """The per-store term -> session-count memo and its invalidation (D-075)."""
+
+    def test_counts_are_reused_and_a_local_add_drops_them(self, tmp_path: Path) -> None:
+        with MemoryStore(tmp_path / "e.db") as store:
+            store.add("alpha beta gamma", session_id="s1")
+            first = store.search("alpha beta zzzqqq", top_k=3)
+            assert first.term_frequencies == {"zzzqqq": 0, "alpha": 1, "beta": 1}
+            assert store._term_df == {"zzzqqq": 0, "alpha": 1, "beta": 1}  # noqa: SLF001
+            second = store.search("alpha beta zzzqqq", top_k=3)
+            assert second.term_frequencies == first.term_frequencies
+            # A new session holding alpha moves the count. A memo that survived the
+            # append would still answer 1 here.
+            store.add("alpha delta", session_id="s2")
+            assert store._term_df == {}  # noqa: SLF001
+            third = store.search("alpha beta zzzqqq", top_k=3)
+            assert third.term_frequencies == {"zzzqqq": 0, "alpha": 2, "beta": 1}
+
+    def test_forget_and_a_sibling_write_drop_the_memo(self, tmp_path: Path) -> None:
+        db = tmp_path / "e.db"
+        with MemoryStore(db) as store:
+            store.add("alpha beta", session_id="s1")
+            store.add("alpha gamma", session_id="s2")
+            first = store.search("alpha beta", top_k=3)
+            assert first.term_frequencies == {"alpha": 2, "beta": 1}
+            store.forget_session("s1")
+            assert store._term_df == {}  # noqa: SLF001
+            after_forget = store.search("alpha beta", top_k=3)
+            assert after_forget.term_frequencies == {"alpha": 1, "beta": 0}
+            # A write from another connection is picked up by _ensure_fresh: the
+            # reload must clear the memo together with the snapshot it describes.
+            with MemoryStore(db) as sibling:
+                sibling.add("beta delta", session_id="s3")
+            after_sibling = store.search("alpha beta", top_k=3)
+            assert after_sibling.term_frequencies == {"alpha": 1, "beta": 1}
+
+    def test_dated_read_does_not_take_or_touch_the_undated_memo(self, tmp_path: Path) -> None:
+        with MemoryStore(tmp_path / "e.db") as store:
+            store.add("媒体投稿界面", session_id="s1", valid_from="2026-01-01")
+            store.add("媒体磁盘告警", session_id="s2", valid_from="2026-09-01")
+            undated = store.search("媒体 磁盘", top_k=5)
+            assert undated.term_frequencies == {"媒体": 2, "磁盘": 1}
+            memo = dict(store._term_df)  # noqa: SLF001
+            assert memo["媒体"] == 2
+            dated = store.search("媒体 磁盘", top_k=5, as_of="2026-03-01")
+            # The era holds one 媒体 and no 磁盘, although the store-wide memo says 2/1.
+            assert dated.term_frequencies == {"媒体": 1, "磁盘": 0}
+            assert store._term_df == memo  # noqa: SLF001
+
+    def test_the_memo_empties_at_its_cap(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setattr(evidence_module, "TERM_DF_CACHE_MAX", 2)
+        with MemoryStore(tmp_path / "e.db") as store:
+            store.add("alpha beta gamma delta", session_id="s1")
+            r = store.search("alpha beta gamma delta", top_k=2)
+            assert r.term_frequencies == {"alpha": 1, "gamma": 1, "delta": 1, "beta": 1}
+            assert len(store._term_df) <= 2  # noqa: SLF001
 
 
 class TestDescribe:

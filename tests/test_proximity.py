@@ -19,7 +19,12 @@ result -- the ordering with and without the bonus is deliberately inverted.
 
 from __future__ import annotations
 
-from brain4agent.tokenize import BM25, window_proximity
+import importlib
+import random
+from pathlib import Path
+
+from brain4agent import MemoryStore
+from brain4agent.tokenize import BM25, _window_proximity_from_positions, window_proximity
 
 
 def _doc(word: str, n: int = 30) -> str:
@@ -336,3 +341,319 @@ def test_chinese_has_no_proximity_terms() -> None:
     assert all(len(seq) >= 40 * 3 for seq in with_bonus._seqs), [len(s) for s in with_bonus._seqs]  # noqa: SLF001
     # No ASCII term survives the filter, so the signal cannot fire.
     assert with_bonus.search(query, top_k=2) == base
+
+
+def test_presence_shortcut_agrees_with_the_window_arithmetic() -> None:
+    """Documents holding zero or one query term skip the scan; their scores must not move.
+
+    ``_apply_proximity`` classifies each candidate from its term multiset first:
+    no query term present -> proximity 0.0, exactly one -> 1/len(q_distinct),
+    and only two or more reach ``window_proximity``. The expected value here is
+    computed with ``window_proximity`` itself, the slow way the shortcut replaced,
+    so a wrong classification shows up as a changed score (D-072).
+    """
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    alpha = 1.5
+    pad = _doc("filler", 130)
+    docs = [
+        ("none", f"zeta eta theta {pad}"),
+        ("one", f"alpha {pad}"),
+        ("two", f"alpha beta {pad}"),
+        ("all", f"alpha beta gamma delta epsilon {pad}"),
+    ]
+    index = BM25(proximity_bonus=alpha, proximity_window=40, proximity_min_terms=5)
+    index.index(docs)
+    ranked = [(i, 1.0 + 0.1 * i) for i in range(len(docs))]
+
+    got = dict(index._apply_proximity(list(ranked), terms, len(docs)))  # noqa: SLF001
+    factors = []
+    for idx, score in ranked:
+        expected = score * (1.0 + alpha * window_proximity(terms, index._seqs[idx], 40))  # noqa: SLF001
+        assert got[idx] == expected, (docs[idx][0], got[idx], expected)
+        factors.append(got[idx] / score)
+    # The three branches really are exercised: none -> unchanged, one -> 1/5, more -> scan.
+    assert factors[0] == 1.0
+    assert factors[1] == 1.0 + alpha * (1.0 / len(terms))
+    assert factors[2] > factors[1] and factors[3] > factors[2]
+
+
+def test_window_scan_is_skipped_unless_two_terms_are_present(monkeypatch) -> None:
+    """Counting calls is the only way to see the shortcut: the scores are identical either way.
+
+    Two of the four documents hold fewer than two distinct query terms, so the
+    scan may run twice. Without the presence classification it runs on all
+    four -- the old code scanned a document with none of the query's terms in
+    it just to return 0.0.
+    """
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    pad = _doc("filler", 130)
+    docs = [
+        ("none", f"zeta {pad}"),
+        ("one", f"alpha {pad}"),
+        ("two", f"alpha beta {pad}"),
+        ("all", f"alpha beta gamma delta epsilon {pad}"),
+    ]
+    index = BM25(proximity_bonus=1.5, proximity_window=40, proximity_min_terms=5)
+    index.index(docs)
+    ranked = [(i, 1.0 + 0.1 * i) for i in range(len(docs))]
+
+    tokenize_module = importlib.import_module("brain4agent.tokenize")
+    real = tokenize_module.window_proximity
+    calls: list[int] = []
+
+    def spy(q_terms, tokens, window=40):
+        calls.append(len(tokens))
+        return real(q_terms, tokens, window)
+
+    monkeypatch.setattr(tokenize_module, "window_proximity", spy)
+    index._apply_proximity(list(ranked), terms, len(docs))  # noqa: SLF001
+    assert len(calls) == 2
+
+
+def test_empty_query_terms_leave_scores_unchanged() -> None:
+    """``proximity_min_terms=0`` lets a query with no ASCII terms reach the re-rank.
+
+    ``q_distinct`` is then empty: every document holds zero of its terms, so the
+    old code got 0.0 from ``window_proximity`` and kept every score. The presence
+    shortcut must keep that behaviour rather than divide by zero.
+    """
+    docs = [
+        ("a", "数据库部署目录 " + "缓存配置服务 " * 20),
+        ("b", "数据库查询接口 " + "缓存配置服务 " * 20),
+    ]
+    query = "数据库查询"
+    with_bonus = BM25(proximity_bonus=2.0, proximity_min_terms=0)
+    with_bonus.index(docs)
+    plain = BM25(proximity_bonus=0.0, proximity_min_terms=0)
+    plain.index(docs)
+    assert with_bonus.search(query, top_k=2) == plain.search(query, top_k=2)
+    # Direct call: no query terms -> every score kept, ties broken by insertion order.
+    got = with_bonus._apply_proximity([(1, 1.0), (0, 1.0), (0, 2.0)], [], 3)  # noqa: SLF001
+    assert got == [(0, 2.0), (0, 1.0), (1, 1.0)]
+
+
+def test_presence_shortcut_keeps_scores_when_the_window_is_disabled() -> None:
+    """A window below one makes ``window_proximity`` return 0.0 for every document.
+
+    The one-term shortcut must not turn into a ``1 / n`` boost there. It did in
+    the first presence-shortcut commit: the single-term branch ran before anything
+    asked whether the window was usable, so ``proximity_window=0`` changed the
+    score of a document holding one query term (D-073). The zero, one and
+    two-plus branches are all checked against the window arithmetic.
+    """
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    alpha = 1.5
+    pad = _doc("filler", 130)
+    docs = [
+        ("one", f"alpha {pad}"),
+        ("two", f"alpha beta {pad}"),
+        ("all", f"alpha beta gamma delta epsilon {pad}"),
+    ]
+    ranked = [(i, 1.0 + 0.1 * i) for i in range(len(docs))]
+    for window in (0, -1):
+        index = BM25(
+            proximity_bonus=alpha,
+            proximity_window=window,
+            proximity_min_terms=5,
+            proximity_min_doc_tokens=1,
+        )
+        index.index(docs)
+        got = dict(index._apply_proximity(list(ranked), terms, len(docs)))  # noqa: SLF001
+        for idx, score in ranked:
+            expected = score * (
+                1.0 + alpha * window_proximity(terms, index._seqs[idx], window)  # noqa: SLF001
+            )
+            assert got[idx] == expected, (window, docs[idx][0], got[idx], expected)
+        # The one-term document is the branch that used to move; it must be unchanged.
+        assert got[0] == ranked[0][1]
+
+
+def test_candidate_filter_skips_the_scan_without_moving_kept_scores(monkeypatch) -> None:
+    """An excluded candidate must not be scanned, and kept scores must not change (D-074).
+
+    ``candidate_filter`` runs before scoring and before the proximity re-rank. The
+    unfiltered result minus the excluded id is the reference: same ids, same order,
+    same floats. The spy also pins who paid for the window scan: only the kept
+    long document with two or more query terms, never the excluded twin.
+    """
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    pad = _doc("filler", 130)
+    docs = [
+        ("keep-none", f"zeta {pad}"),
+        ("keep-one", f"alpha {pad}"),
+        ("keep-many", f"alpha beta gamma delta epsilon {pad}"),
+        ("drop-many", f"alpha beta gamma delta epsilon {pad}"),
+    ]
+    reference = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    reference.index(docs)
+    index = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    index.index(docs)
+    tokenize_module = importlib.import_module("brain4agent.tokenize")
+    real = tokenize_module.window_proximity
+    scanned: list[int] = []
+
+    def spy(q_terms, tokens, window=40):
+        scanned.append(len(tokens))
+        return real(q_terms, tokens, window)
+
+    monkeypatch.setattr(tokenize_module, "window_proximity", spy)
+    query = " ".join(terms)
+    everything = reference.search(query, top_k=len(docs))
+    scanned.clear()
+    asked: list[str] = []
+
+    def allow(mid: str) -> bool:
+        asked.append(mid)
+        return mid != "drop-many"
+
+    kept = index.search(query, top_k=len(docs), candidate_filter=allow)
+    assert kept == [(mid, score) for mid, score in everything if mid != "drop-many"]
+    # keep-none holds no query term, so the ranker never asks about it.
+    assert "keep-none" not in asked
+    assert "drop-many" in asked
+    # Only keep-many has >= 2 query terms and clears the three-window floor.
+    assert scanned == [len(index._seqs[2])]  # noqa: SLF001
+
+
+def test_tag_filter_reaches_the_candidate_predicate(monkeypatch, tmp_path: Path) -> None:
+    """The store hands its visibility rules to the ranker before the re-rank (D-074).
+
+    Two identical long sessions differ only by tag. A search for one scope must
+    return one session and must proximity-scan that one session's tokens only;
+    the same query without a scope scans both.
+    """
+    pad = _doc("filler", 130)
+    body = f"alpha beta gamma delta epsilon {pad}"
+    with MemoryStore(tmp_path / "p.db") as store:
+        store.add(body, session_id="keep", tags=("scope:a",))
+        store.add(body, session_id="drop", tags=("scope:b",))
+        tokenize_module = importlib.import_module("brain4agent.tokenize")
+        real = tokenize_module.window_proximity
+        scanned: list[int] = []
+
+        def spy(q_terms, tokens, window=40):
+            scanned.append(len(tokens))
+            return real(q_terms, tokens, window)
+
+        monkeypatch.setattr(tokenize_module, "window_proximity", spy)
+        real_positions = tokenize_module._window_proximity_from_positions  # noqa: SLF001
+
+        def spy_positions(positions, terms, window=40):
+            scanned.append(sum(len(v) for v in positions.values()))
+            return real_positions(positions, terms, window)
+
+        monkeypatch.setattr(tokenize_module, "_window_proximity_from_positions", spy_positions)
+        query = "alpha beta gamma delta epsilon"
+        scoped = store.search(query, top_k=5, tags=["scope:a"])
+        assert [e.session_id for e in scoped.evidence] == ["keep"]
+        assert len(scanned) == 1
+        scanned.clear()
+        everything = store.search(query, top_k=5)
+        assert len(everything.evidence) == 2
+        assert len(scanned) == 2
+
+
+def test_position_table_proximity_agrees_with_the_token_scan() -> None:
+    """The cached position table answers exactly what ``window_proximity`` answers (D-076)."""
+    rng = random.Random(76)
+    vocab = ["alpha", "beta", "gamma", "delta", "epsilon", "filler"]
+    for _ in range(200):
+        tokens = [rng.choice(vocab) for _ in range(rng.randint(0, 80))]
+        terms = rng.sample(vocab, rng.randint(0, 6))
+        window = rng.choice([-1, 0, 1, 5, 40])
+        positions: dict[str, list[int]] = {}
+        for pos, token in enumerate(tokens):
+            positions.setdefault(token, []).append(pos)
+        expected = window_proximity(terms, tokens, window)
+        assert _window_proximity_from_positions(positions, terms, window) == expected
+
+
+def test_position_cache_is_built_on_the_second_scan() -> None:
+    """One-off scans use the token walk and allocate nothing; the second builds the table."""
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    pad = _doc("filler", 130)
+    docs = [
+        ("a", f"alpha beta gamma delta epsilon {pad}"),
+        ("b", f"beta alpha {pad}"),
+    ]
+    index = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    index.index(docs)
+    query = " ".join(terms)
+    first = index.search(query, top_k=2)
+    # Both documents clear the three-window floor and hold two or more query terms,
+    # so both were scanned -- but only marked as scanned, not indexed.
+    assert index._pos_scanned == bytearray([1, 1])  # noqa: SLF001
+    assert index._pos == {}  # noqa: SLF001
+    second = index.search(query, top_k=2)
+    assert second == first
+    assert set(index._pos) == {0, 1}  # noqa: SLF001
+    assert index._pos_tokens == sum(len(seq) for seq in index._seqs)  # noqa: SLF001
+    assert index.search(query, top_k=2) == first
+
+
+def test_position_cache_follows_set_document_and_add_document() -> None:
+    """Rewriting a document invalidates its table; appending one leaves the others alone."""
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    pad = _doc("filler", 130)
+    docs = [
+        ("a", f"alpha beta gamma delta epsilon {pad}"),
+        ("b", f"beta alpha {pad}"),
+    ]
+    index = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    index.index(docs)
+    query = " ".join(terms)
+    index.search(query, top_k=2)
+    index.search(query, top_k=2)
+    assert index._pos  # noqa: SLF001
+
+    index.set_document("a", index.index_fn(f"zeta {pad}"))
+    assert index._pos == {}  # noqa: SLF001
+    assert index._pos_scanned[0] == 0  # noqa: SLF001
+    rewritten = index.search(query, top_k=3)
+    assert [mid for mid, _ in rewritten] == ["b"]
+    assert index.search(query, top_k=3) == rewritten
+    assert set(index._pos) == {1}  # noqa: SLF001
+
+    index.add_document("c", index.index_fn(f"gamma epsilon alpha {pad}"))
+    assert len(index._pos_scanned) == index._n  # noqa: SLF001
+    appended = index.search(query, top_k=3)
+    assert appended == index.search(query, top_k=3)
+    fresh = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    fresh.index(
+        [
+            ("a", f"zeta {pad}"),
+            ("b", f"beta alpha {pad}"),
+            ("c", f"gamma epsilon alpha {pad}"),
+        ]
+    )
+    assert appended == fresh.search(query, top_k=3)
+
+
+def test_position_cache_stays_within_its_token_budget(monkeypatch) -> None:
+    """The lazy tables are bounded, and a document larger than the budget is not cached."""
+    tokenize_module = importlib.import_module("brain4agent.tokenize")
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    pad = _doc("filler", 130)
+    docs = [
+        ("a", f"alpha beta gamma delta epsilon {pad}"),
+        ("b", f"beta alpha {pad}"),
+        ("c", f"gamma epsilon alpha {pad}"),
+    ]
+    query = " ".join(terms)
+    monkeypatch.setattr(tokenize_module, "POSITION_CACHE_MAX_TOKENS", 300)
+    index = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    index.index(docs)
+    first = index.search(query, top_k=3)
+    assert index.search(query, top_k=3) == first
+    assert index._pos_tokens <= 300  # noqa: SLF001
+    assert index._pos_tokens == sum(len(index._seqs[i]) for i in index._pos)  # noqa: SLF001
+
+    monkeypatch.setattr(tokenize_module, "POSITION_CACHE_MAX_TOKENS", 50)
+    small = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    small.index(docs)
+    small.search(query, top_k=3)
+    small.search(query, top_k=3)
+    # Every document is longer than 50 tokens, so none is cached and every scan
+    # still answers from the token walk.
+    assert small._pos == {}  # noqa: SLF001
+    assert small.search(query, top_k=3) == first
