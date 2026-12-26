@@ -395,6 +395,10 @@ class MemoryStore:
         self._index = BM25()
         self._by_session: dict[str, list[Memory]] = {}
         self._session_text: dict[str, str] = {}
+        # Term -> number of sessions in ``_session_text`` containing it. Filled
+        # by build_evidence on the undated path and dropped whenever that view
+        # changes: ``_reload`` and ``add`` are the only writers (D-075).
+        self._term_df: dict[str, int] = {}
         self._id_to_session: dict[str, str] = {}
         self._dirty = False
         # A depth, not a flag: nested batch() blocks must not let the inner exit
@@ -501,6 +505,7 @@ class MemoryStore:
         ).fetchall()
         self._by_session = {}
         self._session_text = {}
+        self._term_df.clear()
         self._id_to_session = {}
         self._by_id = {}
         index_fn, query_fn = _cached_tokenizers()
@@ -824,6 +829,7 @@ class MemoryStore:
         self._by_id[mid] = mem
         prev = self._session_text.get(sid)
         self._session_text[sid] = text.lower() if prev is None else f"{prev}\n{text.lower()}"
+        self._term_df.clear()
         # Incremental when possible: the index is extended with this row rather
         # than marked dirty, so the next search does not re-read the corpus.
         # Measured on a 2,930-row copy with a 10-token row: add 3.4 ms, and the
@@ -1641,10 +1647,17 @@ class MemoryStore:
             # whenever the filter rejects most of the window. Ranking the whole
             # matching set costs little at this corpus size and keeps the filter
             # truthful.
-            raw = self._index.search(query, top_k=len(self._index))
-            hits = []
-            seen: set[str] = set()
-            for mid, score in raw:
+            #
+            # The same question is handed to the ranker as a candidate predicate
+            # (D-074): a memory this read can never return must not pay for a BM25
+            # score or a proximity scan first. The answers are cached per memory,
+            # so the kept rows are not resolved a second time by the loop below;
+            # ``seen`` stays there, because two memories can redirect to one
+            # replacement and only the first may keep the score.
+            dated_read = at is not None or believed_at is not None
+            resolved: dict[str, str | None] = {}
+
+            def visible_target(mid: str) -> str | None:
                 # A hit on a superseded memory is redirected to its replacement,
                 # not dropped. Dropping was the first implementation and it lost
                 # the answer entirely: "main store" matched the old MySQL memory,
@@ -1659,15 +1672,26 @@ class MemoryStore:
                 # fact is the belief that was actually held, and redirecting it
                 # to the replacement -- which the store had not yet been told
                 # about at that instant -- would erase the very history asked for.
-                if at is not None or believed_at is not None:
-                    target = mid
-                else:
-                    target = mid if include_superseded else self._current(mid)
-                if target is None or target in seen:
-                    continue
-                if not self._visible(
+                if mid in resolved:
+                    return resolved[mid]
+                target = mid if dated_read else (mid if include_superseded else self._current(mid))
+                if target is not None and not self._visible(
                     target, tags, kinds, include_superseded, at, believed_at, writers
                 ):
+                    target = None
+                resolved[mid] = target
+                return target
+
+            raw = self._index.search(
+                query,
+                top_k=len(self._index),
+                candidate_filter=lambda mid: visible_target(mid) is not None,
+            )
+            hits = []
+            seen: set[str] = set()
+            for mid, score in raw:
+                target = visible_target(mid)
+                if target is None or target in seen:
                     continue
                 seen.add(target)
                 hits.append((target, score))
@@ -1698,6 +1722,7 @@ class MemoryStore:
         if at is not None or believed_at is not None:
             by_session, session_text, id_to_session = self._era(at, believed_at)
             corpus_texts: list[str] | None = list(self._session_text.values())
+            term_df_cache: dict[str, int] | None = None
         else:
             by_session, session_text, id_to_session = (
                 self._by_session,
@@ -1705,6 +1730,7 @@ class MemoryStore:
                 self._id_to_session,
             )
             corpus_texts = None
+            term_df_cache = self._term_df
 
         if expand_refs and hits:
             # Truncate to the requested number *first*, then expand: a relation's
@@ -1726,6 +1752,7 @@ class MemoryStore:
                     top_k=len(hits),
                     score_sources=score_sources,
                     corpus_texts=corpus_texts,
+                    term_df_cache=term_df_cache,
                 )
             )
 
@@ -1741,6 +1768,7 @@ class MemoryStore:
                 top_k=top_k,
                 score_sources=score_sources,
                 corpus_texts=corpus_texts,
+                term_df_cache=term_df_cache,
             )
         )
 

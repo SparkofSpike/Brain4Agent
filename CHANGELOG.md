@@ -23,6 +23,23 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   went from 45.4 s to 21.7 s (29.5 to 14.1 ms/query) and a 3000-row synthetic
   store from 9.30 to 8.41 ms/query, with every benchmark number unchanged.
 
+- A disabled proximity window no longer moves a one-term document's score
+  (D-073): the presence shortcut is gated on `proximity_window >= 1`, matching
+  `window_proximity`'s own guard. Default reads were never affected.
+
+- Filtered reads rank only what they can return (D-074). `BM25.search` takes an
+  optional `candidate_filter`, and `MemoryStore.search` passes the visibility
+  rules it used to apply after ranking, so a tag-, kind-, writer-, date- or
+  supersession-excluded memory pays no BM25 score and no proximity scan. On
+  LoCoMo `window_proximity` calls fell 72,369 -> 21,202.
+
+- Query word counts are memoised per store view (D-075). The undated
+  `build_evidence` path reads `term_frequencies` from `MemoryStore._term_df`,
+  dropped by `_reload` and `add` and capped at 4,096 terms; the dated path never
+  uses it. On LoCoMo `build_evidence` fell from 11.92 s to 3.67 s over 1540
+  queries and, with the candidate filter, the query phase from 25.76 s to
+  9.80 s (16.72 to 6.37 ms/query). All three benchmark gates are unchanged.
+
 ## [0.5.0] - 2026-12-23
 
 ### Added

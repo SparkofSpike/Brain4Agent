@@ -5307,3 +5307,111 @@ D-042's probes; the tests below are the part that stays.
   LoCoMo's proximity work lands on sessions the query excluded; D-042), and the
   `_fold_sessions` cost. Neither is touched here.
 
+## D-073 A disabled proximity window keeps every score
+
+**Decision: the single-term presence shortcut only applies when the window is
+usable.** `window_proximity` opens with `if not want or window < 1: return 0.0`,
+before it reads a token. The first presence shortcut (D-072) computed
+`single = 1.0 / len(q_distinct)` unconditionally, and its one-present-term
+branch multiplied by `1 + alpha * single` without asking whether the window was
+on. With `proximity_window` at 0 or below, the floor falls back to
+`window * 3` (also non-positive), so every document clears it, and a document
+holding exactly one distinct query term was boosted where the old code returned
+its score unchanged. Documents holding zero terms, or two or more through
+`window_proximity`, were unaffected.
+
+The shortcut is now gated on `self.proximity_window >= 1`. The default is 40,
+so every benchmark number and ordinary read is unchanged; only a caller who
+switched the bonus's window off could see the difference. In a two-document
+fixture (`alpha`, and `alpha beta`, 130 filler tokens, `proximity_bonus=1.0`,
+`proximity_min_terms=0`, `proximity_min_doc_tokens=1`, `proximity_window=0`)
+the one-term document scored 0.2739510727679112 on D-072's code and
+0.1826340485119408 on the baseline and after this fix.
+
+`tests/test_proximity.py::test_presence_shortcut_keeps_scores_when_the_window_is_disabled`
+pins windows 0 and -1 against `score * (1 + alpha * window_proximity(...))`
+for the zero-, one- and two-plus-term branches.
+
+## D-074 Visibility is decided before BM25 scores and before the proximity scan
+
+**Decision: `BM25.search` takes an optional candidate predicate, and
+`MemoryStore.search` hands it the same visibility rules the post-filter used.**
+A filtering read ranked the whole index (`top_k=len(index)`), then threw most of
+it away: on LoCoMo's tag-filtered reads about nine of ten sessions belong to
+another sample, yet each paid for a score and a `window_proximity` scan first.
+That was the open note in D-042 and D-072.
+
+`BM25.search(query, top_k=10, candidate_filter=None)` now asks the predicate
+with a document's id for every candidate that holds at least one query term,
+before scoring. A False answer drops the document from the candidate set, so it
+pays neither the BM25 term loop nor the proximity scan. Documents holding no
+query term were never candidates and are not asked about. `top_k` applies after
+the filter, and the store still passes `len(self._index)` as before.
+
+The store builds `visible_target(mid)`: the now-familiar target choice (a dated
+read keeps the row it matched; an undated read follows `superseded_by` unless
+`include_superseded`) followed by the same `_visible` call on tags, kinds,
+writers and windows. Its answer is cached in a per-query `resolved` dict, so a
+kept row is resolved once rather than once in the predicate and again in the
+loop. `seen` stays in the loop: two memories may redirect to one replacement,
+and only the first in ranked order may keep the score.
+
+**Why this is exact.** Each document's BM25 score and proximity factor depend
+only on that document and the query, not on which other documents are in the
+candidate set. Restricting the set before ranking therefore keeps every kept
+document's float and relative order (the sort key is `(-score, insertion
+order)`), and the predicate holds exactly when the post-loop would have
+appended the hit. `_fold_sessions`, weight blending and ref expansion see the
+same accepted list in the same order.
+
+Measured on the same LoCoMo workload: in the staged run before the frequency
+memo of D-075, `_apply_proximity` fell 11.14 s -> 3.47 s, `BM25.search`
+14.35 s -> 6.11 s, and the query phase 30.82 s -> 22.35 s. Across the complete
+back-to-back comparison the number of `window_proximity` calls went from
+72,369 (D-072's code) to 21,202 (this work) -- about 71% fewer scans.
+
+`tests/test_proximity.py::test_candidate_filter_skips_the_scan_without_moving_kept_scores`
+checks kept results equal the unfiltered list minus one id, and that the spy is
+called only for the kept long document. `test_tag_filter_reaches_the_candidate_predicate`
+checks a tag-scoped store search scans one of two identical sessions and an
+unscoped search scans both.
+
+## D-075 Term frequencies are memoised against the store view they describe
+
+**Decision: `MemoryStore` owns a term -> session-count memo for its undated
+session texts; `build_evidence` reads and fills it.**
+
+After D-072 and D-074, `build_evidence` was the largest remaining item: 11.92 s
+of 25.76 s on LoCoMo. The cost was `sum(1 for x in texts if t in x)` for every
+question term over all 272 session texts. Over the 1540 queries there are
+14,863 term occurrences but only 1,964 distinct terms: **86.8% of occurrences
+ask for a count an earlier query already computed**. Direct timing of the first
+200 queries put the scan at 5.3-6.25 ms/query.
+
+`build_evidence(..., term_df_cache=None)` uses a supplied cache only on the
+undated path (`corpus_texts is None`). On a hit it takes the stored count; on a
+miss it scans the texts and stores the result. A count is a pure function of
+the lowercased per-session text view, so a hit is exact. The dated path passes
+no cache and keeps computing from its era view, leaving the era-vs-store split
+of D-047 untouched. The cap is `TERM_DF_CACHE_MAX = 4096` entries: when the
+memo is full it is cleared and refilled by the next query's terms, which bounds
+a long-lived server's memory while keeping LoCoMo's 1,964 distinct terms.
+
+**Invalidation.** `_session_text` has two writers, `_reload` and `add`, and both
+clear `_term_df`. Every path that deletes, prunes, restores or refreshes goes
+through `_reload`; a write from another connection is caught by
+`_ensure_fresh` (`PRAGMA data_version`) and reloads; `supersede` changes a
+row's tokens and tags, not its text, so the memo stays valid. The memo is keyed
+by term only, never by `(term, query)`.
+
+Measured on LoCoMo: `build_evidence` 11.92 s -> 3.67 s (-69%), and together
+with D-074 the query phase 25.76 s -> 9.80 s (16.72 -> 6.37 ms/query). The
+synthetic 3000-row store's `build_evidence` fell 1.32 s -> 0.92 s over 200
+queries; its total (9.78-10.11 ms/query across two runs, against 9.62-12.84
+for the earlier versions) is not distinguishable from run-to-run noise: its
+rows mostly sit below the proximity floor and its random queries repeat few
+terms, so most of the memo is misses.
+
+`tests/test_evidence.py::TestTermFrequencyMemo` covers reuse and a local append,
+`forget_session` and a sibling connection's write, the dated read not taking or
+touching the undated memo, and the cap emptying the dict.

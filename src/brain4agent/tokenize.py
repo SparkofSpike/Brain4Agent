@@ -1069,7 +1069,21 @@ class BM25:
                 out.append(best)
         return out
 
-    def search(self, query: str, top_k: int = 10) -> list[tuple[str, float]]:
+    def search(
+        self,
+        query: str,
+        top_k: int = 10,
+        candidate_filter: Callable[[str], bool] | None = None,
+    ) -> list[tuple[str, float]]:
+        """Rank the documents that can score for ``query``.
+
+        ``candidate_filter`` is an optional predicate called with each candidate
+        document's id before it is scored. A False answer skips that document's
+        BM25 terms and its proximity scan. It cannot change the score or the
+        position of any document that is kept, so a caller may pass the visibility
+        rules it would otherwise apply to the result (D-074). The predicate is not
+        called for documents that hold none of the query's terms.
+        """
         if not self._n:
             return []
         # An append since the last query left the idf table and average length
@@ -1116,6 +1130,11 @@ class BM25:
                 candidates.update(idx for idx, _ in posting)
         if not candidates:
             return []
+        if candidate_filter is not None:
+            ids = self._ids
+            candidates = {idx for idx in candidates if candidate_filter(ids[idx])}
+            if not candidates:
+                return []
 
         avgdl = self._avgdl or 1.0
         # One idf per query term, computed once. The vocabulary is 31k and a

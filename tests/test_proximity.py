@@ -20,7 +20,9 @@ result -- the ordering with and without the bonus is deliberately inverted.
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 
+from brain4agent import MemoryStore
 from brain4agent.tokenize import BM25, window_proximity
 
 
@@ -463,3 +465,79 @@ def test_presence_shortcut_keeps_scores_when_the_window_is_disabled() -> None:
             assert got[idx] == expected, (window, docs[idx][0], got[idx], expected)
         # The one-term document is the branch that used to move; it must be unchanged.
         assert got[0] == ranked[0][1]
+
+
+def test_candidate_filter_skips_the_scan_without_moving_kept_scores(monkeypatch) -> None:
+    """An excluded candidate must not be scanned, and kept scores must not change (D-074).
+
+    ``candidate_filter`` runs before scoring and before the proximity re-rank. The
+    unfiltered result minus the excluded id is the reference: same ids, same order,
+    same floats. The spy also pins who paid for the window scan: only the kept
+    long document with two or more query terms, never the excluded twin.
+    """
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    pad = _doc("filler", 130)
+    docs = [
+        ("keep-none", f"zeta {pad}"),
+        ("keep-one", f"alpha {pad}"),
+        ("keep-many", f"alpha beta gamma delta epsilon {pad}"),
+        ("drop-many", f"alpha beta gamma delta epsilon {pad}"),
+    ]
+    index = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    index.index(docs)
+    tokenize_module = importlib.import_module("brain4agent.tokenize")
+    real = tokenize_module.window_proximity
+    scanned: list[int] = []
+
+    def spy(q_terms, tokens, window=40):
+        scanned.append(len(tokens))
+        return real(q_terms, tokens, window)
+
+    monkeypatch.setattr(tokenize_module, "window_proximity", spy)
+    query = " ".join(terms)
+    everything = index.search(query, top_k=len(docs))
+    scanned.clear()
+    asked: list[str] = []
+
+    def allow(mid: str) -> bool:
+        asked.append(mid)
+        return mid != "drop-many"
+
+    kept = index.search(query, top_k=len(docs), candidate_filter=allow)
+    assert kept == [(mid, score) for mid, score in everything if mid != "drop-many"]
+    # keep-none holds no query term, so the ranker never asks about it.
+    assert "keep-none" not in asked
+    assert "drop-many" in asked
+    # Only keep-many has >= 2 query terms and clears the three-window floor.
+    assert scanned == [len(index._seqs[2])]  # noqa: SLF001
+
+
+def test_tag_filter_reaches_the_candidate_predicate(monkeypatch, tmp_path: Path) -> None:
+    """The store hands its visibility rules to the ranker before the re-rank (D-074).
+
+    Two identical long sessions differ only by tag. A search for one scope must
+    return one session and must proximity-scan that one session's tokens only;
+    the same query without a scope scans both.
+    """
+    pad = _doc("filler", 130)
+    body = f"alpha beta gamma delta epsilon {pad}"
+    with MemoryStore(tmp_path / "p.db") as store:
+        store.add(body, session_id="keep", tags=("scope:a",))
+        store.add(body, session_id="drop", tags=("scope:b",))
+        tokenize_module = importlib.import_module("brain4agent.tokenize")
+        real = tokenize_module.window_proximity
+        scanned: list[int] = []
+
+        def spy(q_terms, tokens, window=40):
+            scanned.append(len(tokens))
+            return real(q_terms, tokens, window)
+
+        monkeypatch.setattr(tokenize_module, "window_proximity", spy)
+        query = "alpha beta gamma delta epsilon"
+        scoped = store.search(query, top_k=5, tags=["scope:a"])
+        assert [e.session_id for e in scoped.evidence] == ["keep"]
+        assert len(scanned) == 1
+        scanned.clear()
+        everything = store.search(query, top_k=5)
+        assert len(everything.evidence) == 2
+        assert len(scanned) == 2
