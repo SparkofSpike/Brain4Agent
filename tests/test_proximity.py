@@ -20,10 +20,11 @@ result -- the ordering with and without the bonus is deliberately inverted.
 from __future__ import annotations
 
 import importlib
+import random
 from pathlib import Path
 
 from brain4agent import MemoryStore
-from brain4agent.tokenize import BM25, window_proximity
+from brain4agent.tokenize import BM25, _window_proximity_from_positions, window_proximity
 
 
 def _doc(word: str, n: int = 30) -> str:
@@ -483,6 +484,8 @@ def test_candidate_filter_skips_the_scan_without_moving_kept_scores(monkeypatch)
         ("keep-many", f"alpha beta gamma delta epsilon {pad}"),
         ("drop-many", f"alpha beta gamma delta epsilon {pad}"),
     ]
+    reference = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    reference.index(docs)
     index = BM25(proximity_bonus=1.5, proximity_min_terms=5)
     index.index(docs)
     tokenize_module = importlib.import_module("brain4agent.tokenize")
@@ -495,7 +498,7 @@ def test_candidate_filter_skips_the_scan_without_moving_kept_scores(monkeypatch)
 
     monkeypatch.setattr(tokenize_module, "window_proximity", spy)
     query = " ".join(terms)
-    everything = index.search(query, top_k=len(docs))
+    everything = reference.search(query, top_k=len(docs))
     scanned.clear()
     asked: list[str] = []
 
@@ -533,6 +536,13 @@ def test_tag_filter_reaches_the_candidate_predicate(monkeypatch, tmp_path: Path)
             return real(q_terms, tokens, window)
 
         monkeypatch.setattr(tokenize_module, "window_proximity", spy)
+        real_positions = tokenize_module._window_proximity_from_positions  # noqa: SLF001
+
+        def spy_positions(positions, terms, window=40):
+            scanned.append(sum(len(v) for v in positions.values()))
+            return real_positions(positions, terms, window)
+
+        monkeypatch.setattr(tokenize_module, "_window_proximity_from_positions", spy_positions)
         query = "alpha beta gamma delta epsilon"
         scoped = store.search(query, top_k=5, tags=["scope:a"])
         assert [e.session_id for e in scoped.evidence] == ["keep"]
@@ -541,3 +551,109 @@ def test_tag_filter_reaches_the_candidate_predicate(monkeypatch, tmp_path: Path)
         everything = store.search(query, top_k=5)
         assert len(everything.evidence) == 2
         assert len(scanned) == 2
+
+
+def test_position_table_proximity_agrees_with_the_token_scan() -> None:
+    """The cached position table answers exactly what ``window_proximity`` answers (D-076)."""
+    rng = random.Random(76)
+    vocab = ["alpha", "beta", "gamma", "delta", "epsilon", "filler"]
+    for _ in range(200):
+        tokens = [rng.choice(vocab) for _ in range(rng.randint(0, 80))]
+        terms = rng.sample(vocab, rng.randint(0, 6))
+        window = rng.choice([-1, 0, 1, 5, 40])
+        positions: dict[str, list[int]] = {}
+        for pos, token in enumerate(tokens):
+            positions.setdefault(token, []).append(pos)
+        expected = window_proximity(terms, tokens, window)
+        assert _window_proximity_from_positions(positions, terms, window) == expected
+
+
+def test_position_cache_is_built_on_the_second_scan() -> None:
+    """One-off scans use the token walk and allocate nothing; the second builds the table."""
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    pad = _doc("filler", 130)
+    docs = [
+        ("a", f"alpha beta gamma delta epsilon {pad}"),
+        ("b", f"beta alpha {pad}"),
+    ]
+    index = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    index.index(docs)
+    query = " ".join(terms)
+    first = index.search(query, top_k=2)
+    # Both documents clear the three-window floor and hold two or more query terms,
+    # so both were scanned -- but only marked as scanned, not indexed.
+    assert index._pos_scanned == bytearray([1, 1])  # noqa: SLF001
+    assert index._pos == {}  # noqa: SLF001
+    second = index.search(query, top_k=2)
+    assert second == first
+    assert set(index._pos) == {0, 1}  # noqa: SLF001
+    assert index._pos_tokens == sum(len(seq) for seq in index._seqs)  # noqa: SLF001
+    assert index.search(query, top_k=2) == first
+
+
+def test_position_cache_follows_set_document_and_add_document() -> None:
+    """Rewriting a document invalidates its table; appending one leaves the others alone."""
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    pad = _doc("filler", 130)
+    docs = [
+        ("a", f"alpha beta gamma delta epsilon {pad}"),
+        ("b", f"beta alpha {pad}"),
+    ]
+    index = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    index.index(docs)
+    query = " ".join(terms)
+    index.search(query, top_k=2)
+    index.search(query, top_k=2)
+    assert index._pos  # noqa: SLF001
+
+    index.set_document("a", index.index_fn(f"zeta {pad}"))
+    assert index._pos == {}  # noqa: SLF001
+    assert index._pos_scanned[0] == 0  # noqa: SLF001
+    rewritten = index.search(query, top_k=3)
+    assert [mid for mid, _ in rewritten] == ["b"]
+    assert index.search(query, top_k=3) == rewritten
+    assert set(index._pos) == {1}  # noqa: SLF001
+
+    index.add_document("c", index.index_fn(f"gamma epsilon alpha {pad}"))
+    assert len(index._pos_scanned) == index._n  # noqa: SLF001
+    appended = index.search(query, top_k=3)
+    assert appended == index.search(query, top_k=3)
+    fresh = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    fresh.index(
+        [
+            ("a", f"zeta {pad}"),
+            ("b", f"beta alpha {pad}"),
+            ("c", f"gamma epsilon alpha {pad}"),
+        ]
+    )
+    assert appended == fresh.search(query, top_k=3)
+
+
+def test_position_cache_stays_within_its_token_budget(monkeypatch) -> None:
+    """The lazy tables are bounded, and a document larger than the budget is not cached."""
+    tokenize_module = importlib.import_module("brain4agent.tokenize")
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    pad = _doc("filler", 130)
+    docs = [
+        ("a", f"alpha beta gamma delta epsilon {pad}"),
+        ("b", f"beta alpha {pad}"),
+        ("c", f"gamma epsilon alpha {pad}"),
+    ]
+    query = " ".join(terms)
+    monkeypatch.setattr(tokenize_module, "POSITION_CACHE_MAX_TOKENS", 300)
+    index = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    index.index(docs)
+    first = index.search(query, top_k=3)
+    assert index.search(query, top_k=3) == first
+    assert index._pos_tokens <= 300  # noqa: SLF001
+    assert index._pos_tokens == sum(len(index._seqs[i]) for i in index._pos)  # noqa: SLF001
+
+    monkeypatch.setattr(tokenize_module, "POSITION_CACHE_MAX_TOKENS", 50)
+    small = BM25(proximity_bonus=1.5, proximity_min_terms=5)
+    small.index(docs)
+    small.search(query, top_k=3)
+    small.search(query, top_k=3)
+    # Every document is longer than 50 tokens, so none is cached and every scan
+    # still answers from the token walk.
+    assert small._pos == {}  # noqa: SLF001
+    assert small.search(query, top_k=3) == first

@@ -622,6 +622,58 @@ def window_proximity(
     return best / len(want)
 
 
+# Upper bound on the token positions cached across documents for the proximity
+# shortcut below (D-076). A cached document holds one int per token plus its
+# term -> positions buckets; at 500,000 tokens that is tens of megabytes, not a
+# second copy of the store. LoCoMo's 272 sessions total 327,428 tokens, so the
+# whole benchmark fits. When the next document would exceed the budget the cache
+# is emptied and rebuilt lazily by whichever documents are scanned again.
+POSITION_CACHE_MAX_TOKENS = 500_000
+
+
+def _window_proximity_from_positions(
+    positions: dict[str, list[int]],
+    terms: Sequence[str],
+    window: int = 40,
+) -> float:
+    """``window_proximity`` over a document's term -> sorted positions table.
+
+    Same answer bit for bit, without walking the document's non-query tokens.
+    ``positions`` is the table ``BM25`` caches lazily in ``_positions_of``: only
+    documents the proximity path has already scanned once are indexed, and only
+    positions of query terms are visited (D-076).
+    """
+    want = list(dict.fromkeys(terms))
+    n = len(want)
+    if not n or window < 1:
+        return 0.0
+    occ: list[tuple[int, int]] = []
+    for tid, term in enumerate(want):
+        for pos in positions.get(term, ()):
+            occ.append((pos, tid))
+    occ.sort()
+    counts = [0] * n
+    distinct = 0
+    best = 0
+    left = 0
+    for pos, tid in occ:
+        if counts[tid] == 0:
+            distinct += 1
+        counts[tid] += 1
+        while pos - occ[left][0] >= window:
+            old = occ[left][1]
+            counts[old] -= 1
+            if counts[old] == 0:
+                distinct -= 1
+            left += 1
+        if distinct > best:
+            best = distinct
+            if best == n:
+                # n / n is exactly 1.0; no later window can beat every term.
+                return 1.0
+    return best / n
+
+
 class BM25:
     """Okapi BM25 over a fixed corpus.
 
@@ -711,6 +763,16 @@ class BM25:
         # against `_n` before using it, so turning the bonus on afterwards
         # degrades to plain BM25 instead of raising.
         self._seqs: list[list[str]] = []
+        # Term -> sorted token positions for documents the proximity scan has
+        # already paid for once (D-076). A second scan builds the table and
+        # later scans read it; documents scanned only once never allocate one.
+        # Keyed by document index, so index_tokens/set_document clear it and
+        # add_document needs no edit: existing table positions do not move.
+        self._pos: dict[int, dict[str, list[int]]] = {}
+        self._pos_tokens = 0
+        # 0 -> never scanned, 1 -> scanned once (build a table on the next scan).
+        # Parallel to the documents; reset with the index, appended on add.
+        self._pos_scanned = bytearray()
         # Initialised here as well as in ``index_tokens``: ``add_document`` can
         # be the first thing an empty index does, and ``search`` reads it only
         # through ``_expand``. ``None`` means not built; see ``_fuzzy_candidates``.
@@ -754,6 +816,8 @@ class BM25:
         self._postings = {}
         self._pair_postings = {}
         self._seqs = []
+        self._pos = {}
+        self._pos_tokens = 0
 
         for idx, (_, toks) in enumerate(items):
             seq = [self.normalize(t) for t in toks]
@@ -775,6 +839,7 @@ class BM25:
                     self._pair_postings.setdefault(pair, []).append(idx)
 
         self._n = len(items)
+        self._pos_scanned = bytearray(self._n)
         self._avgdl = (sum(self._lens) / self._n) if self._n else 0.0
         # Deliberately empty. idf is a function of ``_n`` and one term's df, so
         # it is computed for the terms a query asks about rather than for the
@@ -859,6 +924,7 @@ class BM25:
                 self._pair_postings.setdefault(pair, []).append(idx)
 
         self._n += 1
+        self._pos_scanned.append(0)
         # The scoring tables are left stale on purpose: they depend on ``_n``
         # and ``_df`` as a whole. ``_touch_stats`` catches them up once, before
         # the next query, so a batch of k writes pays for one refresh rather
@@ -960,6 +1026,12 @@ class BM25:
 
         if self.proximity_bonus > 0.0 and len(self._seqs) == self._n:
             self._seqs[idx] = seq
+            # The positions moved with the tokens. Dropping the whole table is
+            # the cheap, obviously correct option: set_document is a rare,
+            # single-row repair compared with the scans it would be protecting.
+            self._pos.clear()
+            self._pos_tokens = 0
+            self._pos_scanned[idx] = 0
         self._docs[idx] = counts
         self._lens[idx] = sum(counts.values())
         # ``_idf`` and ``_avgdl`` both moved: df changed for some terms and the
@@ -1068,6 +1140,35 @@ class BM25:
             if best is not None and best not in out:
                 out.append(best)
         return out
+
+    def _positions_of(self, idx: int) -> dict[str, list[int]]:
+        """Term -> sorted token positions for one document, cached (D-076).
+
+        Built only when the proximity path has already scanned this document
+        once; a one-off scan uses ``window_proximity`` directly and allocates
+        nothing. The table holds every token's position in exactly one list, and
+        its total size in tokens is capped by ``POSITION_CACHE_MAX_TOKENS``.
+        The cache is dropped when that budget would be exceeded, on a full
+        index rebuild, and when ``set_document`` rewrites a document.
+        """
+        table = self._pos.get(idx)
+        if table is not None:
+            return table
+        table = {}
+        for pos, term in enumerate(self._seqs[idx]):
+            bucket = table.get(term)
+            if bucket is None:
+                table[term] = [pos]
+            else:
+                bucket.append(pos)
+        size = len(self._seqs[idx])
+        if size and size <= POSITION_CACHE_MAX_TOKENS:
+            if self._pos_tokens + size > POSITION_CACHE_MAX_TOKENS:
+                self._pos.clear()
+                self._pos_tokens = 0
+            self._pos[idx] = table
+            self._pos_tokens += size
+        return table
 
     def search(
         self,
@@ -1241,6 +1342,12 @@ class BM25:
         # window_proximity returns 0.0 for it whatever the presence, so the
         # one-term shortcut must not apply 1/n there (D-073).
         single = 1.0 / len(q_distinct) if q_distinct and self.proximity_window >= 1 else 0.0
+        if self.proximity_window < 1:
+            # window_proximity answers 0.0 for every document, so every factor
+            # is 1.0 and only the ordering is left to do. Returning early here
+            # keeps the disabled case away from the position cache (D-073/D-076).
+            ordered = sorted(ranked, key=lambda kv: (-kv[1], order.get(self._ids[kv[0]], 0)))
+            return ordered[:top_k]
         out: list[tuple[int, float]] = []
         for idx, score in ranked:
             if self._lens[idx] >= floor:
@@ -1256,7 +1363,13 @@ class BM25:
                 elif present == 1:
                     out.append((idx, score * (1.0 + alpha * single)))
                 else:
-                    prox = window_proximity(q_distinct, seqs[idx], self.proximity_window)
+                    if not self._pos_scanned[idx]:
+                        self._pos_scanned[idx] = 1
+                        prox = window_proximity(q_distinct, seqs[idx], self.proximity_window)
+                    else:
+                        prox = _window_proximity_from_positions(
+                            self._positions_of(idx), q_distinct, self.proximity_window
+                        )
                     out.append((idx, score * (1.0 + alpha * prox)))
             else:
                 out.append((idx, score))

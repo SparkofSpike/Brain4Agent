@@ -40,6 +40,14 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   queries and, with the candidate filter, the query phase from 25.76 s to
   9.80 s (16.72 to 6.37 ms/query). All three benchmark gates are unchanged.
 
+- Proximity re-ranking reuses each document's query-term positions from its
+  second scan on (D-076). The table is built lazily, capped at 500,000 cached
+  tokens, and dropped on rebuild or replacement; documents scanned once never
+  allocate one. On LoCoMo the query phase went from 46.20 s on baseline to
+  7.39 s (30.00 -> 4.80 ms/query), with `window_proximity` down from 270,409
+  calls to 272 (the first scan of each of the 272 sessions). Scores and all
+  three benchmark gates are unchanged.
+
 ## [0.5.0] - 2026-12-23
 
 ### Added

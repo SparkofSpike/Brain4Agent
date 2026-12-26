@@ -5415,3 +5415,80 @@ terms, so most of the memo is misses.
 `tests/test_evidence.py::TestTermFrequencyMemo` covers reuse and a local append,
 `forget_session` and a sibling connection's write, the dated read not taking or
 touching the undated memo, and the cap emptying the dict.
+
+## D-076 Query-term positions are cached after a document's first proximity scan
+
+**Decision: `BM25` keeps a lazy, bounded per-document term -> positions table;
+the second proximity scan of a document builds it and later scans read it.**
+
+After D-074 and D-075, `window_proximity` was still 2.63 s of the 9.80 s LoCoMo
+query phase: 21,202 calls, each walking every token of a session to collect the
+positions of the query's terms. Those 272 sessions are each scanned about 78
+times over the run, so the same position lists were rebuilt for every query.
+D-072 rejected rewriting the scan itself, because over recorded calls the
+token walk was already linear and cheap per call; it did not price the cross-
+query repetition.
+
+`BM25._pos_scanned` is a byte per document. A document's **first** proximity
+scan runs the existing `window_proximity` over its tokens and sets the byte; it
+allocates no table, so a one-off scan pays nothing new. On the **second** scan
+`_positions_of(idx)` builds `term -> sorted token positions` once, and
+`_window_proximity_from_positions` answers from those lists: take the sorted
+occurrences of the query's terms, slide the same `window` over them, and
+return the best distinct count over the number of distinct terms. It returns
+1.0 as soon as all terms share a window -- `n / n` is exactly 1.0 and no later
+window can beat it -- and returns 0.0 for an empty term list or `window < 1`,
+matching `window_proximity`. Terms are de-duplicated the same way, so the two
+functions agree bit for bit.
+
+### Bounds and invalidation
+
+- Only documents scanned at least twice allocate a table. A corpus whose
+  queries each touch a document once keeps the old path and old memory use;
+  a long-lived server does not accumulate one table per document ever matched.
+- `POSITION_CACHE_MAX_TOKENS = 500_000` caps the summed sequence length of
+  cached documents. LoCoMo's 272 sessions total 327,428 tokens, so the whole
+  benchmark fits. A document that would push the total over the budget empties
+  the table first (entries are rebuilt lazily on later scans); a single
+  document larger than the budget is never cached.
+- `index_tokens` empties `_pos`, resets `_pos_tokens`, and starts a fresh
+  `_pos_scanned` of length `_n`. `add_document` appends a 0 byte and leaves
+  existing tables alone, because existing documents' positions do not move.
+  `set_document` empties the table and resets that document's byte to 0, so
+  its next scan uses the token walk and the one after rebuilds the table.
+- A disabled window returns from `_apply_proximity` before any presence work
+  or position bookkeeping: every factor is 1.0, so only the ordering is left.
+
+### Evidence
+
+- Same-process A/B on the full LoCoMo tagged workload: 9.27 s -> 5.29 s
+  (6.02 -> 3.43 ms/query) with zero whole-result differences, and all 272
+  tables built in 0.12 s. That prototype built on the first scan; the committed
+  form defers to the second.
+- Complete staged run after D-073..D-076: **7.39 s for 1540 queries
+  (4.80 ms/query)**. `bm25.search` 2.63 s, of which `_apply_proximity` 0.82 s;
+  `window_proximity` is 0.03 s over 272 calls (the first scan of each session).
+  `build_evidence` is 3.52 s and `_annotate` (the access-counter write) 1.05 s.
+  In the same batch before this change: baseline `d70411b` 46.20 s,
+  `d298374` 25.76 s, and `d298374` + D-074/D-075 9.80 s. Runs were minutes
+  apart, so absolute seconds carry some machine noise; the ordering and the
+  call counts do not.
+- Synthetic 3000-row store: 9.36 ms/query after this change (9.78-10.11 for
+  the previous step); its rows mostly sit below the proximity floor, so the
+  position cache is not what moves that benchmark.
+
+`tests/test_proximity.py` adds four tests:
+`test_position_table_proximity_agrees_with_the_token_scan` (200 random token
+sequences and windows -1..40 against `window_proximity`),
+`test_position_cache_is_built_on_the_second_scan`,
+`test_position_cache_follows_set_document_and_add_document` (including a
+fresh index as the reference), and `test_position_cache_stays_within_its_token_budget`
+(a three-document store under a 300-token budget, and documents larger than a
+50-token budget never cached). The two existing call-counting filter tests now
+spy on both the token walk and the position-table function.
+
+The same differential harnesses are still byte-identical after this change:
+300 randomised BM25 configurations (7,200 search results, windows -1, 0, 1,
+5, 40, with adds and replacements) and 80 random stores (3,680 searches across
+the filter and date flags, with adds, supersedes, forgets and a sibling
+connection's write) against `d70411b` and `d298374`.
