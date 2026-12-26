@@ -5179,3 +5179,131 @@ refresh and an upstream release are the same event.
 tracks `main` and does update in place. That is the path the docs lead with, and
 it is why this decision costs users nothing today.
 
+## D-072 Presence answers proximity before the scan, and frequencies answer the corpus summary
+
+**Decision: two exact shortcuts in the query path; no score moved.** On the
+LoCoMo run (1540 queries, 272 sessions) the query phase went from **45.4 s to
+21.7 s** (29.5 to 14.1 ms/query, -52%) with every gate unchanged: zh hit@1
+0.9500 / MRR 0.9613, PMB 74/77 pass and 42/43 active, LoCoMo hit@1 0.7054 /
+hit@5 0.9086 / hit@10 0.9549 / MRR 0.7921. No parameter, threshold, public
+function or result shape changed. A 3000-row synthetic store (1500 sessions,
+200 queries of 2-5 sampled words) went from 9.30 to 8.41 ms/query.
+
+**Where the time went.** Timers wrapped around the store's own functions on the
+full LoCoMo run put two items at the top: `BM25._apply_proximity`, 23.6 s of
+the 45.4 s inside `BM25.search`, and `build_evidence`, 17.4 s. Both run over the
+whole store on every query for reasons the output cannot show:
+`MemoryStore.search` ranks all 272 sessions before the tag filter truncates
+(the open note under D-042), and `build_evidence` summarised the corpus three
+times over for three fields of one result.
+
+### `_apply_proximity`: presence decides two outcomes of three
+
+`window_proximity` returns `best / len(want)`: the largest number of distinct
+query terms sharing one window, over the number of distinct terms. So
+
+- **no query term in the document** -> `best = 0` -> proximity 0.0, score
+  unchanged. Such a document is a candidate only through a phrase pair or a
+  fuzzy expansion, neither of which may take part in proximity (D-042).
+- **exactly one query term in the document** -> `best = 1` -> proximity
+  `1 / n`, wherever that term sits, because a term is always inside its own
+  window.
+- two or more -> only then does the position of each occurrence matter.
+
+The document's term multiset, `_docs[idx]`, is what `_apply_proximity` was
+already scoring against, and it is maintained next to `_seqs[idx]` in
+`index_tokens`, `add_document` and `set_document`. Membership is one hash
+lookup per term, and the loop stops at the second hit. The zero case appends
+`score` itself, the one case computes `score * (1.0 + alpha * (1.0 / n))` --
+the same float `window_proximity` returned for `best = 1` -- and
+`window_proximity` is called for the rest only.
+
+Measured on the first 120 LoCoMo queries with `window_proximity` instrumented:
+13,035 calls, of which **5,511 (42%) had no query term present in the document
+and 4,849 (37%) had exactly one**; 2,675 (21%) had two or more. Replaying 4,000
+recorded call shapes with a timer per class, the zero class held 44.9% of the
+scan time and the one class 35.2% -- **80.1% skipped**. Over the full run
+`_apply_proximity` fell from 23.56 s to 7.11 s.
+
+### `build_evidence`: frequencies first, join never on the undated path
+
+`build_evidence` joined every session into one string on every query
+(`"\n".join(whole)`) to test `t not in joined` for `corpus_missing`, counted
+`sum(1 for x in texts if t in x)` per term for `term_frequencies`, and then
+walked every session per term once more for `corpus_terms = sum(1 for t in
+q_terms if any(t in x for x in texts))`. A question term comes from a word
+tokeniser and holds no newline, so on the undated path `t in joined` is true
+exactly when some session holds `t` -- which is what the frequency count has
+just measured. `corpus_missing` becomes `[t for t in q_terms if not
+term_frequencies[t]]` and `corpus_terms` `sum(1 for t in q_terms if
+term_frequencies[t])`; the join and the second walk are gone. On LoCoMo
+`build_evidence` fell from 17.44 s to 10.66 s; on the synthetic store from 5.0
+to 4.4 ms/query.
+
+The dated path (`as_of`, `known_as_of`) keeps both old operations, because there
+`corpus_texts` is the full store while `texts` is the era: frequency and
+`corpus_terms` stay inside the era, `corpus_missing` stays about the store, and
+the two inputs genuinely differ (D-047). The join costs 0.18 ms/query on the
+synthetic store.
+
+### Why this is exact
+
+- **Differential check, old code against new**, 400 randomised BM25
+  configurations: document lengths 5-900 tokens, bonuses 0.5-3.0, windows 1-40,
+  term floors 0-5, length floors 0-150, phrase bonuses 0-0.3, ASCII and
+  non-ASCII queries, `top_k` 1/2/5/all -- **0 mismatches**, compared as the
+  returned `(id, score)` lists.
+- **5,040 `MemoryStore.search` calls** over randomised stores (1-9 sessions,
+  dated and undated writes, tags, supersede, forget) across plain reads,
+  `tags`, `as_of`, `known_as_of`, `include_superseded`, `weight_blend` and
+  `expand_refs` -- **0 mismatches** in every field of `SearchResult` and
+  `Evidence`, `term_frequencies`, `corpus_missing` and `corpus_terms` included.
+- Both LoCoMo and the other gates reproduce the baseline to four decimals.
+
+The differential harnesses were scratch scripts and are not committed, as with
+D-042's probes; the tests below are the part that stays.
+
+### Tests
+
+- `tests/test_proximity.py::test_window_scan_is_skipped_unless_two_terms_are_present`
+  counts calls into `window_proximity` for documents holding none, one, two and
+  five distinct query terms, and asserts two calls. **It fails on the old code
+  with four.**
+- `test_presence_shortcut_agrees_with_the_window_arithmetic` compares every
+  score with `score * (1 + alpha * window_proximity(...))` and asserts that the
+  three branches are the ones exercised (unchanged, `1 + alpha / n`, scanned).
+- `test_empty_query_terms_leave_scores_unchanged` covers the degenerate input
+  the shortcut at first broke: with `proximity_min_terms=0` a query with no
+  ASCII term passes an empty `q_distinct` to the re-rank, where `1.0 /
+  len(q_distinct)` raised `ZeroDivisionError` instead of keeping every score as
+  `window_proximity([], ...)` returning 0.0 had done.
+- `tests/test_evidence.py::TestCorpusSummary` pins `corpus_missing` and
+  `corpus_terms` to the frequency dict on an undated read, and pins the split
+  between era and store on a dated read: a term that exists only after `as_of`
+  has frequency 0 and is not in `corpus_missing`.
+
+### Rejected
+
+- **Rewriting `window_proximity`.** A slot-indexed sliding window and a
+  two-pass positions-then-terms variant were written and checked equal to the
+  current function on 1,500 recorded calls; replayed over 4,000 calls they took
+  0.483 s (worse) and 0.329 s, against 0.328 s for the current function. The
+  scan is already linear in occurrences; the win is in not calling it.
+- **`map(contains, texts, repeat(t))` for the frequency count:** 8.67 s against
+  8.68 s for the generator over the full LoCoMo corpus -- noise, not a change.
+- **Dropping the dated join too:** that would make `corpus_missing` describe the
+  era and contradict what D-047 promises the field means.
+
+**Caveats.**
+
+- The shortcut assumes `_docs[idx]` and `_seqs[idx]` describe the same
+  document. They are written together today; a future path that edits one
+  without the other would make the presence check disagree with the tokens the
+  scan sees. That is the same invariant `_lens[idx] >= floor` already relies on.
+- The synthetic store moves only 10% because its rows sit far below the
+  three-window floor: the proximity saving belongs to long-session corpora like
+  LoCoMo, the evidence saving to every store.
+- Still open, unchanged: pushing the tag filter into the ranker (about 90% of
+  LoCoMo's proximity work lands on sessions the query excluded; D-042), and the
+  `_fold_sessions` cost. Neither is touched here.
+

@@ -300,15 +300,28 @@ def build_evidence(
     # Checked once against the joined corpus, not per session: 用户 missing from
     # one session says nothing, 用户 missing from every session says everything.
     texts = list(session_text.values())
-    whole = texts if corpus_texts is None else corpus_texts
-    joined = "\n".join(whole)
-    corpus_missing = [t for t in q_terms if t not in joined]
     # Frequency stays inside the era, unlike ``corpus_missing``: it exists to
     # explain this ranking, and a count drawn from memories the ranking refused
     # to consider reads as a contradiction ("freq 3" beside "no session shares
     # a term"). Under a dated read 0 is the meaningful number -- it says the
     # words are absent here, not that they are absent from the store.
+    #
+    # It is also counted first because on the undated path it already answers
+    # the two questions below. A question term holds no newline (it comes from
+    # a word tokeniser), so it occurs in the joined corpus if and only if some
+    # session holds it -- which is exactly what this count just measured. The
+    # join copied the whole store into one string on every query only to be
+    # scanned again for ``corpus_missing``, and ``corpus_terms`` walked every
+    # session per term a second time for a number this dict already holds.
     term_frequencies = {t: sum(1 for x in texts if t in x) for t in q_terms}
+    if corpus_texts is None:
+        corpus_missing = [t for t in q_terms if not term_frequencies[t]]
+    else:
+        # A dated read is the one place the two inputs differ on purpose: the
+        # era decides the frequencies, the full corpus decides this (see the
+        # docstring). The join stays for that path alone.
+        joined = "\n".join(corpus_texts)
+        corpus_missing = [t for t in q_terms if t not in joined]
 
     if not hits:
         return SearchResult(
@@ -365,7 +378,8 @@ def build_evidence(
         if len(evidence) >= top_k:
             break
 
-    corpus_terms = sum(1 for t in q_terms if any(t in x for x in texts))
+    # How many question terms the era holds at all: a frequency above zero.
+    corpus_terms = sum(1 for t in q_terms if term_frequencies[t])
     related_terms: list[str] = []
     if evidence:
         counts: Counter[str] = Counter()

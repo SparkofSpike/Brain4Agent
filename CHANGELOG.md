@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Query latency, with no score moved (D-072). `BM25._apply_proximity` now asks
+  each candidate's term multiset whether it holds zero, one or several of the
+  query's ASCII terms before scanning any token: zero keeps the score, one
+  applies the single-term proximity without the scan, and only two or more
+  reach `window_proximity`. On the LoCoMo run 42% of the calls held no query
+  term and another 37% held exactly one -- 80% of the time spent in the scan --
+  and `_apply_proximity` fell from 23.6 s to 7.1 s across 1540 queries.
+  `evidence.build_evidence` counts `term_frequencies` first and, on the undated
+  path, reads `corpus_missing` and `corpus_terms` out of those counts instead
+  of joining the whole store into one string and walking every session twice
+  more; the dated path (`as_of`, `known_as_of`) keeps its join because the era
+  and the corpus are different inputs there. Together the LoCoMo query phase
+  went from 45.4 s to 21.7 s (29.5 to 14.1 ms/query) and a 3000-row synthetic
+  store from 9.30 to 8.41 ms/query, with every benchmark number unchanged.
+
 ## [0.5.0] - 2026-12-23
 
 ### Added

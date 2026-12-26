@@ -137,6 +137,35 @@ class TestSearch:
             assert "媒体" in by_session["s1"]
 
 
+class TestCorpusSummary:
+    def test_undated_read_derives_corpus_answers_from_frequencies(self, tmp_path: Path) -> None:
+        """``corpus_missing`` and ``corpus_terms`` are the frequencies read back (D-072).
+
+        On an undated read both are functions of ``term_frequencies``: a term is
+        corpus-missing exactly when its count is zero, and the corpus holds the
+        terms counted above zero. Drift between the two would mean a caller is
+        told a word is absent while it is ranked, or the reverse.
+        """
+        with _seeded(tmp_path) as store:
+            r = store.search("媒体投稿界面的部署目录 zzzqqq", top_k=3)
+            assert r.term_frequencies
+            assert set(r.corpus_missing) == {t for t, f in r.term_frequencies.items() if not f}
+            assert r.corpus_terms == sum(1 for f in r.term_frequencies.values() if f)
+
+    def test_dated_read_keeps_the_two_meanings_apart(self, tmp_path: Path) -> None:
+        """Frequency and coverage stay inside the era; missing stays about the store."""
+        with MemoryStore(tmp_path / "e.db") as store:
+            store.add("媒体投稿界面增加了定时投放功能", session_id="s1", valid_from="2026-01-01")
+            store.add("磁盘告警日志写入 /var/log/demo", session_id="s2", valid_from="2026-09-01")
+            r = store.search("媒体 磁盘 zzzqqq", top_k=5, as_of="2026-03-01")
+            assert r.term_frequencies.get("媒体") == 1
+            assert r.term_frequencies.get("磁盘") == 0
+            assert r.corpus_terms == sum(1 for f in r.term_frequencies.values() if f)
+            # 磁盘 exists in the store, only later than the era: not missing.
+            assert "磁盘" not in r.corpus_missing
+            assert "zzzqqq" in r.corpus_missing
+
+
 class TestDescribe:
     def test_empty(self, tmp_path: Path) -> None:
         with _seeded(tmp_path) as store:

@@ -19,6 +19,8 @@ result -- the ordering with and without the bonus is deliberately inverted.
 
 from __future__ import annotations
 
+import importlib
+
 from brain4agent.tokenize import BM25, window_proximity
 
 
@@ -336,3 +338,92 @@ def test_chinese_has_no_proximity_terms() -> None:
     assert all(len(seq) >= 40 * 3 for seq in with_bonus._seqs), [len(s) for s in with_bonus._seqs]  # noqa: SLF001
     # No ASCII term survives the filter, so the signal cannot fire.
     assert with_bonus.search(query, top_k=2) == base
+
+
+def test_presence_shortcut_agrees_with_the_window_arithmetic() -> None:
+    """Documents holding zero or one query term skip the scan; their scores must not move.
+
+    ``_apply_proximity`` classifies each candidate from its term multiset first:
+    no query term present -> proximity 0.0, exactly one -> 1/len(q_distinct),
+    and only two or more reach ``window_proximity``. The expected value here is
+    computed with ``window_proximity`` itself, the slow way the shortcut replaced,
+    so a wrong classification shows up as a changed score (D-072).
+    """
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    alpha = 1.5
+    pad = _doc("filler", 130)
+    docs = [
+        ("none", f"zeta eta theta {pad}"),
+        ("one", f"alpha {pad}"),
+        ("two", f"alpha beta {pad}"),
+        ("all", f"alpha beta gamma delta epsilon {pad}"),
+    ]
+    index = BM25(proximity_bonus=alpha, proximity_window=40, proximity_min_terms=5)
+    index.index(docs)
+    ranked = [(i, 1.0 + 0.1 * i) for i in range(len(docs))]
+
+    got = dict(index._apply_proximity(list(ranked), terms, len(docs)))  # noqa: SLF001
+    factors = []
+    for idx, score in ranked:
+        expected = score * (1.0 + alpha * window_proximity(terms, index._seqs[idx], 40))  # noqa: SLF001
+        assert got[idx] == expected, (docs[idx][0], got[idx], expected)
+        factors.append(got[idx] / score)
+    # The three branches really are exercised: none -> unchanged, one -> 1/5, more -> scan.
+    assert factors[0] == 1.0
+    assert factors[1] == 1.0 + alpha * (1.0 / len(terms))
+    assert factors[2] > factors[1] and factors[3] > factors[2]
+
+
+def test_window_scan_is_skipped_unless_two_terms_are_present(monkeypatch) -> None:
+    """Counting calls is the only way to see the shortcut: the scores are identical either way.
+
+    Two of the four documents hold fewer than two distinct query terms, so the
+    scan may run twice. Without the presence classification it runs on all
+    four -- the old code scanned a document with none of the query's terms in
+    it just to return 0.0.
+    """
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    pad = _doc("filler", 130)
+    docs = [
+        ("none", f"zeta {pad}"),
+        ("one", f"alpha {pad}"),
+        ("two", f"alpha beta {pad}"),
+        ("all", f"alpha beta gamma delta epsilon {pad}"),
+    ]
+    index = BM25(proximity_bonus=1.5, proximity_window=40, proximity_min_terms=5)
+    index.index(docs)
+    ranked = [(i, 1.0 + 0.1 * i) for i in range(len(docs))]
+
+    tokenize_module = importlib.import_module("brain4agent.tokenize")
+    real = tokenize_module.window_proximity
+    calls: list[int] = []
+
+    def spy(q_terms, tokens, window=40):
+        calls.append(len(tokens))
+        return real(q_terms, tokens, window)
+
+    monkeypatch.setattr(tokenize_module, "window_proximity", spy)
+    index._apply_proximity(list(ranked), terms, len(docs))  # noqa: SLF001
+    assert len(calls) == 2
+
+
+def test_empty_query_terms_leave_scores_unchanged() -> None:
+    """``proximity_min_terms=0`` lets a query with no ASCII terms reach the re-rank.
+
+    ``q_distinct`` is then empty: every document holds zero of its terms, so the
+    old code got 0.0 from ``window_proximity`` and kept every score. The presence
+    shortcut must keep that behaviour rather than divide by zero.
+    """
+    docs = [
+        ("a", "数据库部署目录 " + "缓存配置服务 " * 20),
+        ("b", "数据库查询接口 " + "缓存配置服务 " * 20),
+    ]
+    query = "数据库查询"
+    with_bonus = BM25(proximity_bonus=2.0, proximity_min_terms=0)
+    with_bonus.index(docs)
+    plain = BM25(proximity_bonus=0.0, proximity_min_terms=0)
+    plain.index(docs)
+    assert with_bonus.search(query, top_k=2) == plain.search(query, top_k=2)
+    # Direct call: no query terms -> every score kept, ties broken by insertion order.
+    got = with_bonus._apply_proximity([(1, 1.0), (0, 1.0), (0, 2.0)], [], 3)  # noqa: SLF001
+    assert got == [(0, 2.0), (0, 1.0), (1, 1.0)]

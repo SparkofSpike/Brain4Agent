@@ -1187,6 +1187,25 @@ class BM25:
         arithmetic that never fires, and that produced two wrong-answer bugs
         while being written, is a worse trade than 8 ms.
 
+        **Presence answers most calls before any token is scanned.** The
+        document's term multiset (``_docs``) is what the index already scored
+        it by, so asking whether each query term occurs in it costs one hash
+        lookup per term. For two of the three outcomes that lookup decides the
+        result on its own, because the window arithmetic cannot change it:
+
+        * no query term occurs -> ``0.0`` (the document only matched through a
+          phrase pair or a fuzzy correction, neither of which may take part)
+        * exactly one occurs -> ``1 / len(q_distinct)``, since one term is
+          trivially inside its own window wherever it sits
+
+        Only a document holding two or more distinct query terms needs the
+        scan. Measured on the first 120 queries of the LoCoMo run (13,035
+        recorded calls): 42% had no query term present and 37% had exactly one, and
+        those two groups held 80% of the time spent in ``window_proximity``.
+        Skipping their scans left every score bit-identical. In the LoCoMo
+        phase breakdown (D-072) this method fell from 23.6 s to 7.1 s across
+        1540 queries, and the query phase as a whole from 45.4 s to 21.7 s.
+
         Ordering keys: boosted score, then index insertion order. The same rule
         the index uses, and for the same reason: ties must not depend on
         identifier.
@@ -1194,11 +1213,29 @@ class BM25:
         alpha = self.proximity_bonus
         floor = self.proximity_min_doc_tokens or self.proximity_window * 3
         order = self._order
+        docs = self._docs
+        seqs = self._seqs
+        # An empty q_distinct reaches here when proximity_min_terms is 0 and the
+        # query holds no ASCII word; no document can hold a term of an empty
+        # query, so the shortcut below keeps every score as window_proximity did.
+        single = 1.0 / len(q_distinct) if q_distinct else 0.0
         out: list[tuple[int, float]] = []
         for idx, score in ranked:
             if self._lens[idx] >= floor:
-                prox = window_proximity(q_distinct, self._seqs[idx], self.proximity_window)
-                out.append((idx, score * (1.0 + alpha * prox)))
+                counts = docs[idx]
+                present = 0
+                for term in q_distinct:
+                    if term in counts:
+                        present += 1
+                        if present > 1:
+                            break
+                if not present:
+                    out.append((idx, score))
+                elif present == 1:
+                    out.append((idx, score * (1.0 + alpha * single)))
+                else:
+                    prox = window_proximity(q_distinct, seqs[idx], self.proximity_window)
+                    out.append((idx, score * (1.0 + alpha * prox)))
             else:
                 out.append((idx, score))
         out.sort(key=lambda kv: (-kv[1], order.get(self._ids[kv[0]], 0)))
