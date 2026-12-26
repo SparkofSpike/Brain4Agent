@@ -427,3 +427,39 @@ def test_empty_query_terms_leave_scores_unchanged() -> None:
     # Direct call: no query terms -> every score kept, ties broken by insertion order.
     got = with_bonus._apply_proximity([(1, 1.0), (0, 1.0), (0, 2.0)], [], 3)  # noqa: SLF001
     assert got == [(0, 2.0), (0, 1.0), (1, 1.0)]
+
+
+def test_presence_shortcut_keeps_scores_when_the_window_is_disabled() -> None:
+    """A window below one makes ``window_proximity`` return 0.0 for every document.
+
+    The one-term shortcut must not turn into a ``1 / n`` boost there. It did in
+    the first presence-shortcut commit: the single-term branch ran before anything
+    asked whether the window was usable, so ``proximity_window=0`` changed the
+    score of a document holding one query term (D-073). The zero, one and
+    two-plus branches are all checked against the window arithmetic.
+    """
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    alpha = 1.5
+    pad = _doc("filler", 130)
+    docs = [
+        ("one", f"alpha {pad}"),
+        ("two", f"alpha beta {pad}"),
+        ("all", f"alpha beta gamma delta epsilon {pad}"),
+    ]
+    ranked = [(i, 1.0 + 0.1 * i) for i in range(len(docs))]
+    for window in (0, -1):
+        index = BM25(
+            proximity_bonus=alpha,
+            proximity_window=window,
+            proximity_min_terms=5,
+            proximity_min_doc_tokens=1,
+        )
+        index.index(docs)
+        got = dict(index._apply_proximity(list(ranked), terms, len(docs)))  # noqa: SLF001
+        for idx, score in ranked:
+            expected = score * (
+                1.0 + alpha * window_proximity(terms, index._seqs[idx], window)  # noqa: SLF001
+            )
+            assert got[idx] == expected, (window, docs[idx][0], got[idx], expected)
+        # The one-term document is the branch that used to move; it must be unchanged.
+        assert got[0] == ranked[0][1]

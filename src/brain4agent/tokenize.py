@@ -1218,7 +1218,10 @@ class BM25:
         # An empty q_distinct reaches here when proximity_min_terms is 0 and the
         # query holds no ASCII word; no document can hold a term of an empty
         # query, so the shortcut below keeps every score as window_proximity did.
-        single = 1.0 / len(q_distinct) if q_distinct else 0.0
+        # A window below one is the other case that keeps every score:
+        # window_proximity returns 0.0 for it whatever the presence, so the
+        # one-term shortcut must not apply 1/n there (D-073).
+        single = 1.0 / len(q_distinct) if q_distinct and self.proximity_window >= 1 else 0.0
         out: list[tuple[int, float]] = []
         for idx, score in ranked:
             if self._lens[idx] >= floor:
