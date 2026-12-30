@@ -177,6 +177,25 @@ writes because `wal_autocheckpoint` bounds it there, so a WAL-based hint would
 fire on every healthy store. Nothing runs automatically; the hint is evidence
 and the call is yours (D-064).
 
+### Claude Code and Codex
+
+Same MCP server, different hook story:
+
+```sh
+# Claude Code: MCP plus a UserPromptSubmit hook
+claude mcp add brain4agent -e BRAIN4AGENT_DB=/path/to/brain.db \
+  -- python -X utf8 -m brain4agent.mcp_server
+
+# Codex: MCP only
+codex mcp add brain4agent --env BRAIN4AGENT_DB=/path/to/brain.db \
+  -- python -X utf8 -m brain4agent.mcp_server
+```
+
+For Claude Code's hook, `--format claude-code` is required: that client appends
+stdout as context instead of replacing the prompt, and reserves exit 2 for
+"block this prompt". `integrations/claude-code/` has the settings snippet.
+Codex has no prompt hook at all, so there memory is pull-only.
+
 ### Skill (no client restart)
 
 If copying a directory is easier than editing `mcp.json`:

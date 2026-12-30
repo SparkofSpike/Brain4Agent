@@ -5501,3 +5501,132 @@ The same differential harnesses are still byte-identical after this change:
 5, 40, with adds and replacements) and 80 random stores (3,680 searches across
 the filter and date flags, with adds, supersedes, forgets and a sibling
 connection's write) against `d70411b` and `d298374`.
+
+## D-077 Claude Code gets a hook; Codex does not, because Codex has none
+
+**Decision: support both clients, with two different shapes, and say which is
+which.** The MCP server needed no work for either -- it is a standard stdio
+server over the standard protocol, and both clients load it. What was missing
+was the other half: proactive recall, which is a client-side capability and
+therefore differs per client.
+
+| | MCP | skill | hook |
+|---|---|---|---|
+| CodeWhale | yes | yes | yes, `message_submit` |
+| Claude Code | yes | yes | yes, `UserPromptSubmit` |
+| Codex | yes | yes | **no event exists** |
+
+### Claude Code: a second hook contract, not a second hook
+
+`recall-hook` already spoke CodeWhale's contract. Claude Code's differs in three
+ways that matter, and only one of them is about field names:
+
+| | CodeWhale `message_submit` | Claude Code `UserPromptSubmit` |
+|---|---|---|
+| stdin field | `text` | `prompt` |
+| stdout | `{"text": ...}` | plain text, appended as context |
+| replaces the prompt | yes | **no** |
+| exit 2 | ignored | **blocks the prompt** |
+| timeout | 20 s (the CodeWhale hook sets it) | 30 s default |
+
+The stdout row is why the CodeWhale form cannot simply be reused: Claude Code has
+no replacement mechanism, so a JSON envelope would be appended verbatim as a JSON
+literal -- context that is pure noise. The exit-code row is the one that can hurt
+a user. Claude Code reserves exit 2 for "reject this prompt", so a hook that
+crashes that way destroys their message. `recall-hook` therefore returns 0 on
+every path -- unreadable bytes, a payload that is not an object, the wrong field,
+a missing database -- and declines by printing nothing.
+
+`--format claude-code` switches the input field and the output shape. The default
+stays `codewhale`, so no existing installation changes behaviour, and
+`test_default_format_is_still_codewhale` pins that.
+
+**The prompt is not echoed back.** The CodeWhale form must echo, because it
+replaces the submission. Here the client already has the prompt, so echoing it
+would double its token cost for no gain. `test_prompt_is_not_echoed_back` is the
+test for that, and it fails on a copy-paste of the CodeWhale tail.
+
+**Truncation instead of dropping.** The CodeWhale path drops an over-long block
+because there is a 32 000-character cap on the whole replacement and a truncated
+prompt would be worse than no memory. Claude Code caps nothing, so there is only
+the block to consider: it is cut at `CLAUDE_CODE_MAX_CONTEXT` (8 000) and marked
+with an ellipsis. A fixed ceiling rather than a ratio because a hook runs on every
+turn and a block that grows with the conversation is a cost that compounds.
+
+### Codex: no hook, and no pretending otherwise
+
+Codex exposes no event that can extend a prompt before the model reads it.
+`config.toml` has a `notify` key, but it is a turn-*ended* callback -- the program
+is told afterwards and cannot influence the prompt. Checked against
+`codex-cli 0.160.0`: `codex --help`, `codex features`, `codex debug --help` and
+`config.toml` offer nothing else.
+
+So Codex gets MCP and the skill, and `integrations/codex/README.md` says
+"there is no hook" instead of leaving the reader to discover it. A capability
+matrix that shows a checkmark for every client is a matrix nobody can use.
+
+### Why the adapter lives in the CLI and not in a shim
+
+A shell script per client would mean the retrieval and shaping logic had two
+entry points that can drift. `_recall_block` is already shared by
+`recall-context` and `recall-hook`; `--format` keeps the third contract on the
+same function. The only per-client code is `_hook_prompt` (which field) and the
+output tail (which shape) -- about twenty lines.
+
+### Evidence
+
+- `tests/test_recall_hook_claude_code.py`, 17 tests. Mutation-checked: disabling
+  the `--format claude-code` branch turns three of them red
+  (`test_block_is_plain_text_not_json`, `test_prompt_is_not_echoed_back`,
+  `test_oversized_block_is_truncated_not_dropped`), so they assert behaviour and
+  not the presence of a branch.
+- `tests/test_recall_hook_codewhale.py` still passes unchanged, 17 tests: the
+  default path did not move.
+- End-to-end against the real store with a CJK prompt: exit 0, the block comes
+  back with real sessions at coverage 0.49-0.51, no `U+FFFD`. Piped through a
+  file rather than a shell string, because PowerShell 5.1 mangles CJK on the way
+  into a pipe -- the trap `integrations/hooks/README.md` documents.
+- Both shipped config samples are parsed by a test-side check, not eyeballed:
+  `hooks.json` through `json.load` (and asserted to have no keys beyond `hooks`,
+  since Claude Code may reject unknown ones), the TOML through `tomllib`.
+
+### Rejected
+
+- **Emitting the JSON envelope for both clients.** Simpler to write, and wrong:
+  Claude Code would append the literal.
+- **Making Claude Code the default format.** The existing contract is CodeWhale's
+  and installations in the wild use it; a version bump should not silently
+  change what an unconfigured hook does.
+- **Shipping a Claude Code plugin bundle in the same change.** Claude Code does
+  support `hooks/hooks.json` in a plugin, and the CodeWhale bundle is a working
+  template. Deferred, not rejected -- it is additive and does not change the
+  contract above (D-078 records it as open work).
+
+## D-078 A Claude Code plugin bundle is open work (open)
+
+**Status: not built.** D-077 ships the hook as a settings snippet the user
+merges by hand. A plugin bundle would replace that with one installable unit.
+
+Claude Code reads `hooks/hooks.json` from an enabled plugin and merges it with
+the user's own hooks, which is the same arrangement `integrations/codewhale/`
+already uses -- `plugin.json` plus a hooks file plus a skill copy. The pieces
+exist and the format is documented; what is missing is the bundle and its
+verification.
+
+Why it is deferred rather than dropped:
+
+- **It is additive.** The hook contract does not change, so the snippet keeps
+  working either way. Nothing here blocks a release.
+- **The trust question differs.** CodeWhale's installer refuses an agent-issued
+  `plugins trust` and leaves the approval to the person. Whether Claude Code has
+  an equivalent gate, and what a bundle would need to clear it, has not been
+  checked. Shipping a plugin on an unverified trust story is the mistake worth
+  avoiding.
+- **The distribution question is open.** CodeWhale's bundle installs from
+  `github:SparkofSpike/Brain4Agent` because the repository holds exactly one
+  `plugin.json`; a second bundle would make that ambiguous, and the archive
+  could then be refused as a mono-repo. Where a second bundle lives is a real
+  design question, not a packaging detail.
+
+Noting it here so the next person does not re-derive it from the CodeWhale
+bundle and assume the Claude Code path was simply forgotten.

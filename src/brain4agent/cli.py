@@ -230,19 +230,52 @@ def _recall_block(
 # a long user prompt plus the injected block is never thrown away.
 HOOK_MAX_REPLACEMENT = 30_000
 
+# Claude Code appends `UserPromptSubmit` stdout as context and reads no size
+# field, so there is no client cap to respect. The bound is ours: a block that
+# dwarfs the prompt is one the model skips, and a fixed ceiling keeps a hook
+# that runs on every turn from costing more as a conversation grows.
+CLAUDE_CODE_MAX_CONTEXT = 8_000
+
+# The two payload shapes this understands. `codewhale` is CodeWhale's
+# `message_submit`; `claude-code` is Claude Code's `UserPromptSubmit`.
+HOOK_FORMATS = ("codewhale", "claude-code")
+
+
+def _hook_prompt(payload: dict, fmt: str) -> str:
+    """The user's prompt out of a hook payload, or "" when it is not there.
+
+    Kept separate from the two output shapes because the field name is the whole
+    of what differs on the way in: CodeWhale nests the submission under ``text``,
+    Claude Code puts the prompt under ``prompt``. A client that renames either
+    field should fail to inject, never inject the wrong thing -- so an absent or
+    non-string value returns "" and the hook stays silent.
+    """
+    field = "prompt" if fmt == "claude-code" else "text"
+    value = payload.get(field)
+    return value if isinstance(value, str) and value.strip() else ""
+
 
 def cmd_recall_hook(args: argparse.Namespace) -> int:
-    """Handle a CodeWhale ``message_submit`` payload: JSON in, JSON out.
+    """Handle a client hook payload on stdin. JSON in; the shape depends on format.
 
-    CodeWhale runs the hook with the submission as a JSON document on stdin and
-    reads an optional ``{"text": "..."}`` from stdout to replace the submitted
-    text. Any other shape -- empty stdout, no ``text`` key, ``{"text": ""}`` --
-    leaves the prompt untouched, so every failure path here returns 0 silently
-    rather than risking a blocked or mangled submission.
+    Two clients, two contracts, one retrieval path:
 
-    This is also the one integration path where the PowerShell CJK trap does not
-    apply: CodeWhale spawns the command with ``cmd /C`` and speaks JSON over a
-    pipe, so nothing re-encodes the prompt through a console code page.
+    * ``--format codewhale`` (default): CodeWhale's ``message_submit``. The
+      answer is ``{"text": "<memory>\\n\\n<original>"}``, a *replacement* of what
+      the user submitted. Empty stdout, a missing ``text`` key or ``{"text": ""}``
+      all leave the prompt untouched.
+    * ``--format claude-code``: Claude Code's ``UserPromptSubmit``. Plain-text
+      stdout is *appended as extra context*; the client does not offer a
+      replacement, so the block goes out on its own.
+
+    The difference that matters is failure. CodeWhale reads an absent ``text`` as
+    "leave it alone". Claude Code reserves exit 2 for "block this prompt", so a
+    hook that dies that way costs the user their message. Every path here
+    therefore returns 0 -- silence is how this declines to act.
+
+    The PowerShell CJK trap does not apply to either: both clients spawn the
+    command directly and speak JSON over a pipe, so the prompt never passes
+    through a console code page.
     """
     raw = sys.stdin.buffer.read()
     if not raw.strip():
@@ -254,8 +287,8 @@ def cmd_recall_hook(args: argparse.Namespace) -> int:
     if not isinstance(payload, dict):
         return 0
 
-    text = payload.get("text")
-    if not isinstance(text, str) or not text.strip():
+    text = _hook_prompt(payload, args.format)
+    if not text:
         return 0
     # A missing database is the normal state on a fresh machine, not an error.
     if not Path(args.db).is_file():
@@ -275,6 +308,16 @@ def cmd_recall_hook(args: argparse.Namespace) -> int:
         store.close()
 
     if not block:
+        return 0
+
+    if args.format == "claude-code":
+        # Plain text, appended after the prompt by the client. Truncated rather
+        # than dropped: unlike the replacement form there is no whole-submission
+        # cap to protect, so the useful head of the block still gets sent.
+        if len(block) > CLAUDE_CODE_MAX_CONTEXT:
+            block = block[:CLAUDE_CODE_MAX_CONTEXT] + "\n…"
+        sys.stdout.buffer.write(block.encode("utf-8"))
+        sys.stdout.buffer.flush()
         return 0
 
     combined = block + "\n\n" + text
@@ -946,7 +989,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     rh = sub.add_parser(
         "recall-hook",
-        help="CodeWhale message_submit hook: JSON prompt on stdin, JSON replacement out",
+        help="client hook: JSON payload on stdin, shape set by --format",
+    )
+    rh.add_argument(
+        "--format",
+        choices=HOOK_FORMATS,
+        default="codewhale",
+        help=(
+            "codewhale: message_submit, answers with a JSON replacement; "
+            "claude-code: UserPromptSubmit, answers with plain-text context"
+        ),
     )
     rh.add_argument("--top-k", "-k", type=int, default=3)
     rh.add_argument("--max-chars", type=int, default=1500)

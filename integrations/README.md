@@ -212,6 +212,52 @@ records: two memory servers in one client, and the agent queries the wrong one
 and reports "not in memory" for something that was in the other. One store, one
 server, configured by hand, is the arrangement that has been tested.
 
+## Claude Code
+
+Two routes, both documented in `claude-code/`: the MCP server (pull) and a
+`UserPromptSubmit` hook (push). The hook is where the contract differs from
+CodeWhale's -- see below.
+
+```sh
+claude mcp add brain4agent -e BRAIN4AGENT_DB=/path/to/brain.db \
+  -- python -X utf8 -m brain4agent.mcp_server
+```
+
+```json
+{"hooks": {"UserPromptSubmit": [{"hooks": [{
+    "type": "command",
+    "command": "python -X utf8 -m brain4agent recall-hook --format claude-code",
+    "timeout": 30
+}]}]}}
+```
+
+`--format claude-code` is required, and the reason is a contract difference, not
+a preference:
+
+| | CodeWhale `message_submit` | Claude Code `UserPromptSubmit` |
+|---|---|---|
+| stdin field | `text` | `prompt` |
+| stdout | `{"text": ...}` | plain text, appended as context |
+| replaces the prompt | yes | **no** |
+| exit 2 | ignored | **blocks the prompt** |
+
+Claude Code has no replacement mechanism, so the CodeWhale form's JSON envelope
+would be appended verbatim as a JSON literal. It also reserves exit 2 for "reject
+this prompt", which is why `recall-hook` returns 0 on every path -- unreadable
+input, wrong payload shape, missing database -- and declines by printing nothing.
+`tests/test_recall_hook_claude_code.py` asserts that per path.
+
+## Codex CLI
+
+MCP only. `codex mcp add brain4agent --env BRAIN4AGENT_DB=... -- python -X utf8 -m
+brain4agent.mcp_server`, or by hand in `~/.codex/config.toml`; see `codex/`.
+
+**There is no hook.** Codex exposes no event that can extend a prompt before the
+model reads it -- its `notify` key is a turn-*ended* callback and cannot
+influence the prompt. So on Codex, memory is available when the agent asks for
+it, and proactive recall is a Claude Code or CodeWhale feature. That is a client
+capability boundary; `codex/README.md` states it rather than implying more.
+
 ## CodeWhale / Claude Code skill
 
 A skill carries no protocol — it is a document the agent reads and then calls the
@@ -243,6 +289,9 @@ Both paths are the same underlying code, so a fix in `src/` reaches both.
 | Invocation | tool call, always available | agent reads and decides | automatic, before each prompt |
 | Token cost | tool schemas always in context | skill body only when loaded | only when something matches |
 | Best for | frequent use in one client | occasional use, many clients | context you did not know to ask for |
+| CodeWhale | yes | yes | yes (`message_submit`) |
+| Claude Code | yes | yes | yes (`UserPromptSubmit`, `--format claude-code`) |
+| Codex | yes | yes | **no hook exists** |
 
 The plugin bundle is not a fourth option in that table — it ships the hook and
 the skill together for clients that support plugins. Use it when you want the

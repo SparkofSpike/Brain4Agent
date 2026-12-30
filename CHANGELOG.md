@@ -6,6 +6,26 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Claude Code support, both routes (D-077). The MCP server already worked --
+  it is a standard stdio server -- so this adds the missing half: a
+  `UserPromptSubmit` hook. `recall-hook` gains `--format claude-code`, which
+  reads the prompt under `prompt` instead of `text` and prints plain text for
+  the client to append, because Claude Code has no prompt-replacement
+  mechanism. The default stays `codewhale`, so the existing contract is
+  unchanged; `tests/test_recall_hook_claude_code.py` pins both, including that a
+  CodeWhale payload injects nothing through the Claude Code hook.
+
+  Every path exits 0. Claude Code reserves exit 2 for "block this prompt", so a
+  hook that crashed that way would cost the user their message; the tests assert
+  exit 0 for unreadable input, wrong payload shape and a missing database.
+
+- `integrations/claude-code/` and `integrations/codex/` (D-077). Codex gets MCP
+  and the skill; it gets no hook because the client has none -- its `notify` key
+  fires after a turn and cannot touch the prompt. The docs say that plainly
+  instead of implying parity.
+
 ### Changed
 
 - Query latency, with no score moved (D-072). `BM25._apply_proximity` now asks
