@@ -103,6 +103,14 @@ ALLOW: tuple[tuple[str, str, str], ...] = (
     (".gitignore", "private memory store", ".neuralmemory/"),
     # Synthetic corpus for the scale probe: invented directories, not a machine.
     ("bench/zh/scale_probe.py", "home directory with a username", '"/home/deploy/x",'),
+    # A probe of a specific third-party tree, so the path has to be the real one.
+    # The test skips when DSH is absent, and the point of D-079 is that the
+    # finding is pinned against the installed codec rather than described.
+    (
+        "tests/test_dsh_hook_contract.py",
+        "machine-local path",
+        'Path(r"D:\\DSH"),',
+    ),
 )
 
 # Generated / vendored trees that are never source.

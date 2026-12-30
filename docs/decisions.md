@@ -5630,3 +5630,185 @@ Why it is deferred rather than dropped:
 
 Noting it here so the next person does not re-derive it from the CodeWhale
 bundle and assume the Claude Code path was simply forgotten.
+
+## D-079 Three marketplaces, three different refusals -- none is "just submit it"
+
+**Decision: do not submit to any official directory; ship a self-hosted
+marketplace instead.** The gap is not one problem with three spellings. Each
+host refuses or freezes for a different reason, and two of the three refusals are
+structural rather than political.
+
+Surveyed 2026-12-30 against `claude-code 2.1.207`, `codex-cli 0.160.0`, and the
+upstream CodeWhale tree.
+
+| host | official directory takes outside plugins? | updates reach users? | what blocks us |
+|---|---|---|---|
+| CodeWhale | yes, via `marketplace.json` entry | **no** -- pinned entry is frozen | the host re-fetches the recorded spec (D-071) |
+| Claude Code | yes, via the directory portal | yes, merges to a tracked branch | **hooks and local MCP servers are refused for unverified orgs** |
+| Codex | **no submission path found** | n/a | official catalog is OpenAI-vendored only |
+| DSH | no directory concept at all | via npm version | **it is not a marketplace, it is pnpm** |
+
+### Claude Code: the refusal names our two core features
+
+`claude.com/docs/directory/publish`:
+
+> If your organization isn't **Verified**, the directory refuses a plugin that
+> includes certain components, such as a hook or a local MCP server.
+
+Both are the product. The proactive-recall half is a `UserPromptSubmit` hook
+(D-077); the pull half is a local stdio MCP server. A submission that stripped
+them would be a skill folder that shells out to a CLI — which is a real thing we
+ship, and not the thing worth listing.
+
+The other gates, for the record: a paid claude.ai plan is required (Pro, Max,
+Ultra, Team or Enterprise); on Team and Enterprise the submitter needs Owner or
+a Directory-scoped role; the first organization to submit a given repository
+folder holds that listing permanently, and the portal refuses a second
+organization's attempt. Verified status is requested through **Help and appeals**
+in the portal, needs a paid plan and a proven domain, and a person at Anthropic
+decides. There is no application form for it.
+
+Worth stating plainly because it is the opposite of D-071: **the directory's
+update model is healthy.** "Updates without resubmitting" -- merging to the
+tracked branch is the release, and the directory picks up each commit, scans it,
+and serves it. The freeze that makes a CodeWhale catalog entry a trap does not
+exist here. If the component restriction ever lifts, this is the door to knock
+on.
+
+### Codex: there is nothing to submit to
+
+`codex plugin` exposes `add`, `list`, `marketplace {add,list,upgrade,remove}` and
+`remove`. Every one of those operates on marketplaces the user configures. The
+bundled official catalog (`openai-api-curated`, "Codex official") declares each
+entry with `"source": {"source": "local", "path": "./plugins/<name>"}` -- the
+plugins are vendored inside OpenAI's own runtime, and the entries that are third
+party by name (circleci, sentry, superpowers, game-studio) are still local paths
+in that tree. Searching for a submission portal turned up nothing.
+
+So on Codex the only reachable catalog is one you host. That is not a downgrade
+relative to CodeWhale -- `codex plugin marketplace add owner/repo` works, and
+`codex plugin marketplace upgrade` refreshes the snapshot -- but it does mean the
+word "marketplace" covers a user-added source, not a public store.
+
+### DSH: there is no marketplace to survey, and that changes the answer
+
+`@deepseek-ai/dsh-plugin-manager` (0.2.0-rc.2) installs *npm packages* into a
+profile. Its README is explicit about the pipeline: `inspect(spec)` resolves a
+spec through `pnpm view` against the configured registry, `installBundle` runs
+`pnpm add --registry`, and registries are tried in turn -- `options.registry`,
+then pnpm's own, then `fallbackRegistries`, defaulting to
+`https://registry.npmmirror.com/`. The word `marketplace` appears zero times in
+the compiled module.
+
+So the question "can we submit to DSH's marketplace" has no referent. DSH has a
+package registry and a bundle format (`package.json` with a `dsh` key:
+`manifestVersion`, `bundle.patch` pointing at a `cordis.patch.yml`), and
+publishing is `npm publish`. Two consequences that matter:
+
+- **Distribution is easier than the other three**, not harder: a published npm
+  package is reachable by `dsh plugin <profile> install <name>`, and version
+  updates ride the registry like any dependency. No reviewer, no catalog entry.
+- **But the artifact must be a DSH bundle**, which is a Cordis plugin package --
+  TypeScript, in-process, carrying a `cordis.patch.yml`. Brain4Agent is a Python
+  library with a stdio MCP server. There is no version of "publish Brain4Agent to
+  npm" that produces a DSH bundle, because the bundle *is* host code that runs in
+  the harness process.
+
+DSH does offer a better path than any of the three, but it is not the free win
+the shape suggests, and the difference is worth recording precisely:
+**`@deepseek-ai/dsh-hooks-claude-code` runs an existing Claude Code `hooks.json`
+(or a settings file's `hooks` key) during harness runs.** It supports
+`UserPromptSubmit`, and `promptPayload` puts the text under `prompt`, which is
+the field D-077's adapter already reads. So far, the same contract.
+
+**But it does not read plain-text stdout.** `dsh-hook-protocol`'s
+`parseHookOutput` keeps the trimmed output in a `stdout` field, and
+`mergeHookOutputs` only ever pushes `out.additionalContext` into the context list.
+Grep confirms `out.stdout` is never read outside the codec. `additionalContext`
+is populated from exactly one place:
+
+```js
+const addCtx = str(hso, "additionalContext");   // hso = hookSpecificOutput
+```
+
+Claude Code itself does the opposite -- D-077 relies on it: plain-text stdout on
+`UserPromptSubmit` is appended as context. So `--format claude-code` as shipped
+injects **nothing** on DSH. The payload side matches, the output side does not.
+
+That makes a third and fourth format necessary rather than a second hook:
+
+| client | stdout expected |
+|---|---|
+| CodeWhale | `{"text": "<memory>\n\n<prompt>"}` |
+| Claude Code | plain text |
+| DSH (via `dsh-hooks-claude-code`) | `{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "<memory>"}}` |
+
+Note what stays constant across all three: the answer is the *memory block*, and
+the prompt is never echoed. Only the envelope moves, which is why the adapter is
+~20 lines and not a second implementation. The DSH form is Claude Code's own JSON
+output shape -- the one Claude Code documents as an alternative to plain text,
+which the bridge implements and D-077 chose not to use because plain text was
+simpler there.
+
+Wiring it is a `configPath` and a `--format dsh`:
+
+```yaml
+- name: '@deepseek-ai/dsh-hooks-claude-code'
+  config:
+    configPath: ./.dsh/hooks.json
+```
+
+**Status: not implemented.** This decision records the finding; adding the
+branch is the next step if DSH support is wanted. The point of writing it down is
+that "DSH runs Claude Code hooks" is true and insufficient -- a claim worth
+testing against the codec before anyone ships it as a compatibility win.
+
+A sibling package, `@deepseek-ai/dsh-hooks-codex`, bridges Codex hooks the same
+way. Whether Codex's dialect uses plain stdout or a JSON field was not checked;
+assume it needs the same verification.
+
+A sibling package, `@deepseek-ai/dsh-hooks-codex`, does the same for Codex hooks
+-- worth checking before writing a Codex hook off on the grounds that Codex has
+no native one, though the Codex surface is still the weakest of the four.
+
+### What "self-hosted" actually buys
+
+All three hosts accept a marketplace you own:
+
+- Claude Code: `.claude-plugin/marketplace.json` with one entry whose
+  `source` is `"./"`, then `claude plugin marketplace add SparkofSpike/Brain4Agent`
+  and `claude plugin install brain4agent@<marketplace>`. Updates follow the
+  `version` in `plugin.json`, which is the same number `tests/test_version.py`
+  already keeps in sync with `pyproject.toml`.
+- Codex: `.agents/plugins/marketplace.json` in a repository, added with
+  `codex plugin marketplace add`.
+- CodeWhale: the existing `plugins install github:SparkofSpike/Brain4Agent`
+  already tracks `main`, which D-071 records as the reason today's gap costs
+  users nothing.
+
+Nothing here needs a reviewer's approval, and none of it can be revoked by a
+policy change. That is the argument for doing it first.
+
+### Rejected
+
+- **Submitting a stripped-down bundle to Anthropic's directory.** A listing that
+  omits the hook and the MCP server misrepresents what the plugin does. Shipping
+  a weaker artifact to get a badge is the trade D-071 already refused once.
+- **Treating the three as one "marketplace support" line item.** They fail
+  differently: CodeWhale freezes updates, Claude Code restricts components, Codex
+  has no door. A document that says "marketplace: supported" would be false in
+  three different ways.
+- **Waiting on the CodeWhale issue (#18) before doing anything.** That issue
+  governs one host. The other two paths are actionable today.
+
+### Revisit when
+
+- Anthropic's Verified status is obtained, or the component restriction for
+  unverified organizations changes. Then the directory becomes viable for the
+  full plugin, updates included.
+- Codex publishes a submission path. Then re-run this survey before assuming the
+  catalog shape.
+- Upstream answers codewhale-hq/codewhale-plugin-marketplace#18 (D-071).
+- A DSH-native bundle becomes worth building. That needs a decision about
+  shipping TypeScript in a Python repository, which is a larger question than
+  this one and is not answered here.
