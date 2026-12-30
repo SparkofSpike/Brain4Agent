@@ -5252,7 +5252,9 @@ synthetic store.
   configurations: document lengths 5-900 tokens, bonuses 0.5-3.0, windows 1-40,
   term floors 0-5, length floors 0-150, phrase bonuses 0-0.3, ASCII and
   non-ASCII queries, `top_k` 1/2/5/all -- **0 mismatches**, compared as the
-  returned `(id, score)` lists.
+  returned `(id, score)` lists. (D-076 re-ran a narrower 300-configuration
+  subset against a later tree: 7,200 results, 0 mismatches. The two counts
+  measure different harnesses, not two readings of one.)
 - **5,040 `MemoryStore.search` calls** over randomised stores (1-9 sessions,
   dated and undated writes, tags, supersede, forget) across plain reads,
   `tags`, `as_of`, `known_as_of`, `include_superseded`, `weight_blend` and
@@ -5300,6 +5302,13 @@ D-042's probes; the tests below are the part that stays.
   document. They are written together today; a future path that edits one
   without the other would make the presence check disagree with the tokens the
   scan sees. That is the same invariant `_lens[idx] >= floor` already relies on.
+- The *dated* path still tests `t not in "\n".join(corpus_texts)`, so it relies
+  on no question term containing a line separator -- otherwise the term would
+  match the join itself and be reported as present forever. `question_terms`
+  cannot produce one today (both tokenisers split on every separator), and
+  `test_question_terms_never_contain_a_line_separator` pins it. The undated path
+  no longer joins at all: it reads `corpus_missing` off `term_frequencies`, which
+  is a comparison and not a substring test, so it is correct for any term.
 - The synthetic store moves only 10% because its rows sit far below the
   three-window floor: the proximity saving belongs to long-session corpora like
   LoCoMo, the evidence saving to every store.

@@ -37,6 +37,44 @@ class TestQuestionTerms:
         joined = "".join(question_terms("杭州测试机上装的是什么数据库？"))
         assert "数据库" in joined or "数据" in joined
 
+    def test_question_terms_never_contain_a_line_separator(self) -> None:
+        """No term may hold a line separator (D-072).
+
+        The dated read decides ``corpus_missing`` with `t not in "\n".join(...)`.
+        A term containing the separator would match the join no matter what the
+        sessions hold, and the word would be reported as present forever -- the
+        false-negative mirror of the 27 false abstentions D-018 exists to prevent.
+        Both tokenisers split on every separator, so this cannot happen today;
+        the test fails the day a phrase-aware tokeniser starts returning one.
+        """
+        separators = [
+            "\n",
+            "\r",
+            "\t",
+            "\x0b",
+            "\x0c",
+            "\x1c",
+            "\x1d",
+            "\x1e",
+            "\x85",
+            "\u2028",
+            "\u2029",
+        ]
+        queries = [
+            "媒体投稿界面的部署目录在哪",
+            "what is the deploy dir\nand the port",
+            "alpha\nbeta\tgamma  delta",
+            "a\u2028b\u2029c",
+            "数据库\n",
+            "中文\n混合english mix",
+            "IP 192.0.2.1\n掩码 255.255.255.0",
+            "version 1.2.3\r\nbuild 4567",
+        ]
+        for query in queries:
+            for term in question_terms(query):
+                for sep in separators:
+                    assert sep not in term, (query, term, repr(sep))
+
     def test_longest_first(self) -> None:
         terms = question_terms("媒体投稿界面的定时投放")
         if len(terms) > 1:
