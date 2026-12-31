@@ -5646,7 +5646,7 @@ upstream CodeWhale tree.
 | CodeWhale | yes, via `marketplace.json` entry | **no** -- pinned entry is frozen | the host re-fetches the recorded spec (D-071) |
 | Claude Code | yes, via the directory portal | yes, merges to a tracked branch | **hooks and local MCP servers are refused for unverified orgs** |
 | Codex | **no submission path found** | n/a | official catalog is OpenAI-vendored only |
-| DSH | no directory concept at all | via npm version | **it is not a marketplace, it is pnpm** |
+| DSH | **yes -- an index you publish, no reviewer** (0.4.0-rc.2; D-080) | via npm version, or a pinned commit | the artifact must be a DSH bundle |
 
 ### Claude Code: the refusal names our two core features
 
@@ -5690,7 +5690,14 @@ relative to CodeWhale -- `codex plugin marketplace add owner/repo` works, and
 `codex plugin marketplace upgrade` refreshes the snapshot -- but it does mean the
 word "marketplace" covers a user-added source, not a public store.
 
-### DSH: there is no marketplace to survey, and that changes the answer
+### DSH: no marketplace in 0.2 -- superseded by D-080
+
+**Status: this section described 0.2.0-rc.2 and is kept for the reasoning, not
+the conclusion.** Upgrading to 0.4.0-rc.2 turned up `dsh-plugin-market` and
+`dsh-plugin-market-index`, which D-080 covers. What still holds below is the
+publishing mechanic: it is npm, and the artifact must be a bundle.
+
+### DSH 0.2: there is no marketplace to survey, and that changes the answer
 
 `@deepseek-ai/dsh-plugin-manager` (0.2.0-rc.2) installs *npm packages* into a
 profile. Its README is explicit about the pipeline: `inspect(spec)` resolves a
@@ -5812,3 +5819,131 @@ policy change. That is the argument for doing it first.
 - A DSH-native bundle becomes worth building. That needs a decision about
   shipping TypeScript in a Python repository, which is a larger question than
   this one and is not answered here.
+
+## D-080 DSH 0.4 shipped a decentralised market -- and it is the one we could enter
+
+**Decision: D-079's DSH row was wrong as of 0.4.0-rc.2, and this is the first
+host whose marketplace we can actually join.** Verified on the upgraded tree
+(`@deepseek-ai/dsh` 0.4.0-rc.2, node v24.24.0), not from documentation.
+
+### What changed
+
+DSH 0.2.0-rc.2 had `@deepseek-ai/dsh-plugin-manager` and nothing else: install
+was `pnpm add --registry`, and the word "marketplace" did not appear in the
+compiled module. D-079 recorded that faithfully.
+
+0.4.0-rc.2 adds four packages:
+
+| package | role |
+|---|---|
+| `dsh-plugin-market` | host reader of the indexes a user configures |
+| `dsh-plugin-market-index` | the format-1 validator and install-argument builder |
+| `dsh-experimental-plugin-market-bundle` | a "Discover" tab that browses and installs |
+| `dsh-client-ui-plugin-market` | the UI |
+
+### It is not a directory, and that is the point
+
+There is **no submission**. A user adds an index URL --
+`https://example.com/index.json`, or `git+https://github.com/acme/plugins.git`,
+optionally with `?path=...&ref=...`. DSH fetches it, validates it with
+`parseMarketIndex`, and shows what it lists. Whoever publishes the index decides
+what is in it.
+
+So the three refusals D-079 catalogued do not apply here:
+
+- no reviewer to satisfy, so the Verified-org component restriction that blocks
+  Claude Code has no counterpart;
+- no pinned-entry freeze, because the index names `name@version` and the
+  registry serves whatever that resolves to;
+- no vendor deciding who gets in.
+
+The row in D-079's table is corrected: DSH takes an index you publish, and the
+gate becomes the artifact, not the admission.
+
+### The artifact gate is real, though
+
+`MarketVersion.source` is either `{type: 'npm'}` or
+`{type: 'git', url, commit, path?}`. `marketInstallTarget` turns the first into
+`name@version` and the second into a commit-pinned `git+https` URL. Both end at
+`pluginManager.installBundle`, which runs pnpm and then requires the package to
+declare a DSH bundle: a `package.json` with a `dsh` key whose `bundle.patch`
+points at a `cordis.patch.yml`. That is TypeScript host code running in the
+harness process.
+
+Brain4Agent is a Python library with a stdio MCP server. No npm package we could
+publish satisfies that, so the index is open and the shelf is still out of reach
+-- for the bundle *as a bundle*.
+
+### Why this is still the best of the four
+
+**The index format takes npm directly.** `source: {type: 'npm'}` means the
+listed version installs with pnpm, which is exactly how someone installs the
+`brain4agent` MCP CLI today. So the useful move is not "port Brain4Agent to
+TypeScript" but "list a thin bundle whose patch registers an MCP server and the
+hook we already ship". The bundle is small; the work it fronts is Python and
+already written.
+
+That is a design question worth a separate decision, and this one does not
+presume the answer. What it settles is that **the entry exists** -- unlike
+Claude Code's directory, DSH does not have to approve us first.
+
+### Verified end to end
+
+A hand-written format-1 index was parsed by the shipped validator and produced a
+correct install target, run against the upgraded tree:
+
+```
+PARSE OK
+plugins: brain4agent
+ install target: {"spec":"brain4agent@0.5.0"}
+```
+
+The document carried `format: 1`, localized `title`/`description`, a declared
+`metadata.categories.memory`, and one plugin with
+`source: {type: 'npm'}`, `engines: {dsh: '>=0.4.0-rc.2'}`, `publishTimestamp`.
+The validator accepted it and `marketInstallTarget` emitted `brain4agent@0.5.0`
+-- the npm spec, not a git pin. Two mechanics worth remembering: `metadata`
+declarations are required before a plugin may reference a category id, and
+`marketInstallTarget` takes the version *object*, not `(name, versionString)`.
+
+### Two more findings from the upgrade
+
+**The hook bridge is no longer bundled.** 0.2 shipped
+`@deepseek-ai/dsh-hooks-claude-code` in the tree; 0.4.0-rc.2 has 391 packages
+under `@deepseek-ai` and not one is named `*hook*`. It still publishes at
+0.4.0-rc.2 and installs on demand, which is the shape a plugin market makes
+sensible: a bridge you opt into, not a dependency every profile carries.
+`@deepseek-ai/dsh-hooks-codex` remains unpublished at this version, so Codex
+hooks still cannot be verified here.
+
+**D-077's contract finding survived the upgrade unchanged.** Re-checked against
+`dsh-hook-protocol` 0.4.0-rc.2:
+
+- `additionalContext` is read only from `hookSpecificOutput` -- still true;
+- plain stdout is recorded in a `stdout` field -- still true;
+- `mergeHookOutputs` never reads `out.stdout` -- still true.
+
+So the `--format dsh` gap D-079 recorded is real on 0.4 too, and the reasoning
+that DSH needs a JSON envelope where Claude Code takes plain text still holds.
+
+### Rejected
+
+- **Porting Brain4Agent to a TypeScript DSH bundle.** The retrieval core is
+  Python, benchmarked in Python, and the whole point of the MCP server is that
+  the language does not matter across the process boundary. A port would be a
+  second implementation with no benchmark behind it.
+- **Publishing an index that lists a bundle we have not built.** The validator
+  cannot check that the package declares a bundle (`Generator obligations are
+  unchecked` is in its own Known Limitations), so an index entry would install
+  and then fail at enablement. Listing first and building later would put a
+  broken entry in front of users.
+
+### Revisit when
+
+- A thin MCP-registering bundle is scoped. Then an index under this repository
+  (`git+https://github.com/SparkofSpike/Brain4Agent`) can list it, and DSH
+  becomes the first host where a Brain4Agent entry exists.
+- `@deepseek-ai/dsh-hooks-codex` publishes at a version matching 0.4, so the
+  Codex hook dialect can be verified rather than assumed.
+- The DSH index format gains a way to point at a non-bundle MCP server. Then the
+  artifact gate disappears and the Python server can be listed as-is.
