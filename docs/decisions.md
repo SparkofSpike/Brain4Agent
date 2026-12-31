@@ -5938,11 +5938,33 @@ that DSH needs a JSON envelope where Claude Code takes plain text still holds.
   and then fail at enablement. Listing first and building later would put a
   broken entry in front of users.
 
-### Revisit when
+### Built: the bundle is `integrations/dsh/`
 
-- A thin MCP-registering bundle is scoped. Then an index under this repository
-  (`git+https://github.com/SparkofSpike/Brain4Agent`) can list it, and DSH
-  becomes the first host where a Brain4Agent entry exists.
+The thin bundle this decision called for now exists. It is 2.6 KB across three
+files and contains no JavaScript:
+
+```
+bundle/package.json    dsh.bundle.patch -> ./cordis.patch.yml
+bundle/index.js        export {};
+bundle/cordis.patch.yml one dsh-mcp-client row running the Python server
+index/index.json       the format-1 index that lists it
+```
+
+Verified against the real host, in this order: `pnpm` installed the package into
+a profile; DSH read `dsh.bundle.patch`; the patch applied; `--dump-config` showed
+the `brain4agent-mcp` row with zero `skipping profile bundle` lines; and the
+index parsed through `parseMarketIndex`, resolving to `brain4agent-dsh@0.5.0`.
+`tests/test_dsh_bundle.py` (13 tests) runs both parsers so a format change fails
+in CI rather than in somebody's Discover tab.
+
+Two things that cost time and are worth remembering: node resolves
+`node_modules` by walking *up* from the script directory, so a validation probe
+has to live inside the DSH tree (and delete itself); and a stray `mcp-b4a` row
+in `$DSH_HOME/cordis.patch.yml` registers the same server a second time under
+`b4a__*`, which is D-031's ambiguity one layer down. The bundle replaces that
+hand-written row, not adds to it.
+
+### Revisit when
 - `@deepseek-ai/dsh-hooks-codex` publishes at a version matching 0.4, so the
   Codex hook dialect can be verified rather than assumed.
 - The DSH index format gains a way to point at a non-bundle MCP server. Then the

@@ -1,0 +1,30 @@
+{
+  "name": "brain4agent-dsh",
+  "version": "0.5.0",
+  "description": "Brain4Agent long-term memory for DeepSeek Harness: registers the stdio MCP server so the harness sees b4a_remember / b4a_recall and the rest",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.js",
+  "keywords": [
+    "dsh",
+    "dsh-bundle",
+    "memory",
+    "mcp",
+    "agent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SparkofSpike/Brain4Agent.git"
+  },
+  "homepage": "https://github.com/SparkofSpike/Brain4Agent#readme",
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml"
+  ]
+}

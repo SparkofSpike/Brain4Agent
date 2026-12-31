@@ -258,6 +258,25 @@ influence the prompt. So on Codex, memory is available when the agent asks for
 it, and proactive recall is a Claude Code or CodeWhale feature. That is a client
 capability boundary; `codex/README.md` states it rather than implying more.
 
+## DeepSeek Harness (DSH)
+
+The only host with a published entry, because DSH's market is decentralised --
+there is no reviewer. `dsh/` holds a profile bundle and the index that lists it.
+
+```sh
+dsh plugin --profile web install brain4agent-dsh
+```
+
+The bundle carries no JavaScript: it is a `package.json` with a
+`dsh.bundle.patch` key, an empty `index.js`, and a patch that inserts one
+`dsh-mcp-client` row running `python -m brain4agent.mcp_server`. Tools arrive as
+`brain4agent_b4a_recall` and so on. Porting the core to TypeScript would be a
+second implementation with no benchmark behind it (D-080).
+
+Requires DSH >= 0.4.0-rc.2 (0.2 had no market) and Node ^24.22.3 || >=26.13.1
+(DSH's own floor). See `dsh/README.md` for the index and the two validator rules
+that are easy to trip.
+
 ## CodeWhale / Claude Code skill
 
 A skill carries no protocol — it is a document the agent reads and then calls the
@@ -292,6 +311,7 @@ Both paths are the same underlying code, so a fix in `src/` reaches both.
 | CodeWhale | yes | yes | yes (`message_submit`) |
 | Claude Code | yes | yes | yes (`UserPromptSubmit`, `--format claude-code`) |
 | Codex | yes | yes | **no hook exists** |
+| DSH | yes, as a bundle | yes | via the `dsh-hooks-claude-code` bridge |
 
 The plugin bundle is not a fourth option in that table — it ships the hook and
 the skill together for clients that support plugins. Use it when you want the

@@ -1,0 +1,43 @@
+# Brain4Agent memory for DeepSeek Harness.
+#
+# The bundle is this file plus an empty entry module. There is no TypeScript
+# because there is nothing for it to do: `dsh-mcp-client` starts the Python MCP
+# server (already published on PyPI) over stdio, and DSH registers its tools as
+# native ones. Retrieval stays in Python, where the benchmarks are.
+#
+# The tools arrive namespaced by `serverName`: `brain4agent_b4a_recall`,
+# `brain4agent_b4a_remember`, and so on.
+#
+# Why an MCP client rather than a native plugin: the whole point of the stdio
+# boundary is that the harness does not care what language answers on it. A
+# native bundle would be a second implementation of the retrieval core with no
+# benchmark behind it (D-080).
+- insert:
+    - id: brain4agent-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: brain4agent
+        transport: stdio
+        command: python
+        args:
+          - -X
+          - utf8
+          - -m
+          - brain4agent.mcp_server
+        # BRAIN4AGENT_DB is optional. Without it the CLI uses the per-user data
+        # directory (%LOCALAPPDATA%\brain4agent\brain.db on Windows,
+        # ~/Library/Application Support/brain4agent/brain.db on macOS,
+        # $XDG_DATA_HOME/brain4agent/brain.db on Linux), which is absolute and
+        # therefore the same file from every project.
+        #
+        # Set it to share one store with another client's brain4agent entry.
+        # Two stores is the failure D-031 records.
+        env:
+          BRAIN4AGENT_DB: !!js process.env.BRAIN4AGENT_DB
+        # A cold start pays jieba's ~800 ms dictionary load; a headless run
+        # should not lose its first query to that.
+        startupTimeoutMs: 30000
+        toolCallTimeoutMs: 60000
+        # A memory server that fails to start must not take the profile with it.
+        # The harness logs the failure and runs without these tools.
+        failOnStartupError: false

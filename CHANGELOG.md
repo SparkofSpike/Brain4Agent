@@ -8,6 +8,27 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A DeepSeek Harness bundle and market index (D-080). `integrations/dsh/` holds
+  a profile bundle -- `package.json` with `dsh.bundle.patch`, an empty
+  `index.js`, and a `cordis.patch.yml` that inserts one `dsh-mcp-client` row
+  running `python -m brain4agent.mcp_server` -- and a format-1 market index that
+  lists it. There is no JavaScript in the bundle because there is nothing for it
+  to do: the stdio boundary is the whole point, and the retrieval core stays in
+  Python.
+
+  DSH is the first host where a Brain4Agent entry can exist at all. Its market
+  is decentralised: you publish an index, a user adds its URL, and no reviewer
+  stands between. Claude Code's directory refuses hooks and local MCP servers
+  from unverified organizations (D-079); DSH has no such gate.
+
+  Verified end to end, not described: `pnpm` installs the bundle into a profile,
+  DSH reads `dsh.bundle.patch` and applies it, and `--dump-config` shows the
+  `brain4agent-mcp` row with zero `skipping profile bundle` warnings. The index
+  parses through DSH's own `parseMarketIndex` and resolves to
+  `brain4agent-dsh@0.5.0`.
+
+### Added
+
 - Claude Code support, both routes (D-077). The MCP server already worked --
   it is a standard stdio server -- so this adds the missing half: a
   `UserPromptSubmit` hook. `recall-hook` gains `--format claude-code`, which

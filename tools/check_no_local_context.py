@@ -111,6 +111,13 @@ ALLOW: tuple[tuple[str, str, str], ...] = (
         "machine-local path",
         'Path(r"D:\\DSH"),',
     ),
+    # Same reason: the bundle's index has to be run through DSH's own parsers,
+    # so the probe needs the real install path. Skips when DSH is absent.
+    (
+        "tests/test_dsh_bundle.py",
+        "machine-local path",
+        'Path(r"D:\\DSH"),',
+    ),
 )
 
 # Generated / vendored trees that are never source.

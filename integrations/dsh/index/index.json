@@ -1,0 +1,60 @@
+{
+  "format": 1,
+  "name": "brain4agent",
+  "title": {
+    "en": "Brain4Agent",
+    "zh": "Brain4Agent"
+  },
+  "description": {
+    "en": "Long-term memory for agents: CJK-first retrieval, no model in the core path, evidence instead of confidence scores.",
+    "zh": "为 agent 提供长期记忆：CJK 优先的检索，核心路径零模型调用，给证据而不是置信分数。"
+  },
+  "metadata": {
+    "categories": {
+      "memory": {
+        "title": {
+          "en": "Memory",
+          "zh": "记忆"
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "brain4agent-dsh",
+      "title": {
+        "en": "Brain4Agent memory"
+      },
+      "description": {
+        "en": "Registers the Brain4Agent stdio MCP server, so the harness sees b4a_remember, b4a_recall, b4a_ask and the other ten tools.",
+        "zh": "注册 Brain4Agent 的 stdio MCP 服务器，harness 即可使用 b4a_remember、b4a_recall、b4a_ask 等十三个工具。"
+      },
+      "author": "SparkofSpike",
+      "metadata": {
+        "category": "memory",
+        "keywords": [
+          "memory",
+          "mcp",
+          "bm25",
+          "cjk"
+        ]
+      },
+      "repository": {
+        "url": "https://github.com/SparkofSpike/Brain4Agent",
+        "directory": "integrations/dsh/bundle"
+      },
+      "versions": [
+        {
+          "version": "0.5.0",
+          "publishTimestamp": 1767225600,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.2"
+          }
+        }
+      ]
+    }
+  ]
+}
